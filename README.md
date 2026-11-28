@@ -18,7 +18,7 @@ Windows 优先验收。首个 Applet 由 PowerShell 冷启动 fzf 浮窗，支�
 
 ## 快速开始
 
-将 Windows x64 便携 ZIP 解压，在解压后的 `Termole-0.1.0-win64` 目录打开 Windows PowerShell 5.1。启动默认 Shell：
+从 [GitHub Latest Release](https://github.com/Coh1e/termole/releases/latest) 下载 Windows x64 便携 ZIP。解压后，在包含 `bin` 和 `share` 的目录打开 Windows PowerShell 5.1，再运行以下命令启动默认 Shell。
 
 ~~~powershell
 .\bin\termole.exe
