@@ -18,14 +18,20 @@ Windows 优先验收。首个 Applet 由 PowerShell 冷启动 fzf 浮窗，支�
 
 ## 快速开始
 
-在 Windows 上，如果已经有 `termole.exe`，在它所在的目录打开 PowerShell：
+将 Windows x64 便携 ZIP 解压，在解压后的 `Termole-0.1.0-win64` 目录打开 Windows PowerShell 5.1。启动默认 Shell：
 
 ~~~powershell
-.\termole.exe
-.\termole.exe -e cmd.exe /k ver
+.\bin\termole.exe
 ~~~
 
-第一条打开默认 Shell。第二条打开一个运行 Windows 版本查询的独立窗口，在窗口中输入 `exit` 后，调用方的 PowerShell 继续执行。
+要预览并选择文件，请单独安装 [fzf](https://github.com/junegunn/fzf)，将 `fzf.exe` 所在目录加入 `PATH`。在同一个 PowerShell 中确认 fzf 可用，再启动包内示例：
+
+~~~powershell
+fzf --version
+.\share\termole\examples\select-file.ps1 -Directory .
+~~~
+
+输入文件名的一部分筛选，右侧会显示当前文件的预览。按 Enter 确认后，脚本将完整文件路径输出到 PowerShell。按 Esc 取消。将 `-Directory .` 中的 `.` 换成其他目录即可在该目录的直属文件中选择。
 
 ## 从源码构建
 
