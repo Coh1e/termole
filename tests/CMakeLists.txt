@@ -214,6 +214,13 @@ if(TERMOLE_POWERSHELL)
 
   add_executable(termole_visual_test visual/visual_test.cpp sdk-consumer/capture.cpp)
   target_link_libraries(termole_visual_test PRIVATE termole termole_build_options psapi windowscodecs ole32)
+  if(MINGW)
+    # Inject a failure at the Direct2D renderer boundary in this test binary only.
+    target_compile_definitions(termole_visual_test PRIVATE TERMOLE_TEST_PAINT_FAILURE)
+    target_link_libraries(termole_visual_test PRIVATE dwmapi)
+    target_link_options(termole_visual_test PRIVATE
+      "LINKER:--wrap=_ZN7termole8Renderer5paintEP5HDC__RK7tagRECTRKNS_8SnapshotEb")
+  endif()
   add_dependencies(termole_visual_test termole_visual_child termole_input_child termole_app)
 
   foreach(mode latency latency-standalone)

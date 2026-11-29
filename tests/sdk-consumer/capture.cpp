@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <unordered_set>
 
 namespace {
@@ -79,7 +78,7 @@ uint8_t channel(uint32_t pixel, int shift)
 namespace capture {
 
 bool window(HWND hwnd, const std::filesystem::path& png, Stats& out_stats, std::string& error,
-            std::span<Sample> samples, Method method)
+            std::span<Sample> samples, Method method, uint32_t initial_rgb)
 {
     out_stats = Stats{};
     RECT rectangle{};
@@ -123,7 +122,8 @@ bool window(HWND hwnd, const std::filesystem::path& png, Stats& out_stats, std::
         error = "CreateDIBSection failed";
         return false;
     }
-    std::memset(bits, 0, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+    const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    std::fill_n(static_cast<uint32_t*>(bits), pixel_count, initial_rgb);
     const HGDIOBJ previous = ::SelectObject(memory, bitmap);
 
     BOOL printed = TRUE;
@@ -131,6 +131,8 @@ bool window(HWND hwnd, const std::filesystem::path& png, Stats& out_stats, std::
         // PrintWindow may first dispatch a queued on-screen paint. To test a
         // synchronous off-screen draw alone, send the client message directly.
         ::SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memory), PRF_CLIENT);
+    } else if (method == Method::Desktop) {
+        printed = ::BitBlt(memory, 0, 0, width, height, screen, rectangle.left, rectangle.top, SRCCOPY);
     } else {
         printed = ::PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT);
         if (!printed) printed = ::PrintWindow(hwnd, memory, 0);
@@ -139,7 +141,6 @@ bool window(HWND hwnd, const std::filesystem::path& png, Stats& out_stats, std::
     for (auto& sample : samples) sample.color = ::GetPixel(memory, sample.x, sample.y);
 
     const auto* pixels = static_cast<const uint32_t*>(bits);
-    const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
     const uint32_t background = pixel_count != 0 ? pixels[0] : 0;
     const uint8_t background_red = channel(background, 16);
     const uint8_t background_green = channel(background, 8);
@@ -178,7 +179,7 @@ bool window(HWND hwnd, const std::filesystem::path& png, Stats& out_stats, std::
     ::ReleaseDC(nullptr, screen);
 
     if (!printed) {
-        error = "PrintWindow failed";
+        error = method == Method::Desktop ? "desktop BitBlt failed" : "PrintWindow failed";
         return false;
     }
     return error.empty();

@@ -412,6 +412,7 @@ void NativeView::on_paint()
     const HWND window = window_.load(std::memory_order_acquire);
     if (!window) return;
 
+    if (paint_failed_) ::InvalidateRect(window, nullptr, FALSE);
     PAINTSTRUCT paint{};
     HDC device = ::BeginPaint(window, &paint);
     paint_count_.fetch_add(1, std::memory_order_relaxed);
@@ -458,6 +459,12 @@ void NativeView::paint_client(HWND window, HDC device, bool print)
 {
     RECT client{};
     ::GetClientRect(window, &client);
+    const auto black = static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH));
+    if (print && paint_failed_) {
+        ::FillRect(device, &client, black);
+        return;
+    }
+
     bool painted = false;
     if (renderer_) {
         Snapshot latest;
@@ -480,8 +487,13 @@ void NativeView::paint_client(HWND window, HDC device, bool print)
                 painted_alt_frame_ = latest.live_alternate_screen ? std::move(latest) : Snapshot{};
         }
     }
+    if (!print) paint_failed_ = !painted;
     if (!painted) {
-        ::FillRect(device, &client, static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH)));
+        // A paint DC may be clipped to a damaged region. The fallback covers
+        // the whole View, and the next successful paint restores all of it.
+        const HDC fallback = print ? nullptr : ::GetDC(window);
+        ::FillRect(fallback ? fallback : device, &client, black);
+        if (fallback) ::ReleaseDC(window, fallback);
     }
 }
 
@@ -530,7 +542,7 @@ void NativeView::clear_selection()
 
 std::string NativeView::selection_text() const
 {
-    if (!has_selection_ || !session_) return {};
+    if (paint_failed_ || !has_selection_ || !session_) return {};
     const Snapshot& frame = painted_alt_frame_;
     if (frame.cells.empty()) {
         return session_->selection_text(selection_anchor_row_, selection_anchor_column_,
@@ -560,7 +572,7 @@ std::string NativeView::selection_text() const
 
 std::string NativeView::viewport_text() const
 {
-    if (!session_) return {};
+    if (paint_failed_ || !session_) return {};
     if (!painted_alt_frame_.cells.empty())
         return viewport_text_from(painted_alt_frame_);
     return viewport_text_from(session_->snapshot(scroll_offset_));

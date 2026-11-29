@@ -18,6 +18,7 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -35,6 +36,31 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef TERMOLE_TEST_PAINT_FAILURE
+#include <dwmapi.h>
+
+namespace termole {
+class Renderer;
+struct Snapshot;
+}
+
+namespace {
+bool fail_next_paint = false;
+}
+
+extern "C" bool real_renderer_paint(termole::Renderer*, HDC, const RECT&, const termole::Snapshot&, bool)
+    asm("__real__ZN7termole8Renderer5paintEP5HDC__RK7tagRECTRKNS_8SnapshotEb");
+extern "C" bool wrap_renderer_paint(termole::Renderer*, HDC, const RECT&, const termole::Snapshot&, bool)
+    asm("__wrap__ZN7termole8Renderer5paintEP5HDC__RK7tagRECTRKNS_8SnapshotEb");
+
+bool wrap_renderer_paint(termole::Renderer* renderer, HDC device, const RECT& client,
+                         const termole::Snapshot& snapshot, bool focused)
+{
+    if (std::exchange(fail_next_paint, false)) return false;
+    return real_renderer_paint(renderer, device, client, snapshot, focused);
+}
+#endif
 
 namespace {
 
@@ -1021,6 +1047,77 @@ int run_preview_redraw(const Options& options)
     const auto after_display = view->viewport_text();
     check(after_display && after_display->contains("Main screen") && !after_display->contains("Old header"),
           "painting the window advances the viewport to the main screen");
+
+#ifdef TERMOLE_TEST_PAINT_FAILURE
+    const RECT damage{0, 0, 4, 4};
+    const auto repaint_damage = [&](std::string_view phase) {
+        const HWND hwnd = view->hwnd();
+        RECT pending{};
+        const bool bounded = ::ValidateRect(hwnd, nullptr) && ::InvalidateRect(hwnd, &damage, FALSE) &&
+                             ::GetUpdateRect(hwnd, &pending, FALSE) && ::EqualRect(&pending, &damage);
+        const auto before = view->paint_count();
+        const bool painted = bounded && ::UpdateWindow(hwnd) && view->paint_count() == before + 1;
+        check(painted, std::string(phase) + " sends one WM_PAINT with only the small damage rectangle pending");
+        return painted;
+    };
+    const auto capture_paint_state = [&](std::string_view phase, bool black, std::string_view selection) {
+        const auto points = [&] {
+            const int y = static_cast<int>(1.1f * view->cell_height());
+            return std::array{capture::Sample{static_cast<int>(1.5f * view->cell_width()), y},
+                              capture::Sample{static_cast<int>(5.5f * view->cell_width()), y}};
+        };
+        auto screen = points(), printed = points();
+        capture::Stats screen_stats, printed_stats;
+        std::string screen_error, print_error;
+        const std::string label = "09-" + std::string(phase);
+        const auto count = view->paint_count();
+        ::DwmFlush();
+        const bool screen_ok = capture::window(view->hwnd(), options.artifacts / (label + "-window.png"),
+                                               screen_stats, screen_error, screen, capture::Method::Desktop);
+        const bool print_ok = capture::window(view->hwnd(), options.artifacts / (label + "-print.png"),
+                                              printed_stats, print_error, printed, capture::Method::PrintClient,
+                                              black ? 0x00ff00ffu : 0u);
+        const auto selected = view->selection_text();
+        const auto viewport = view->viewport_text();
+        std::cout << label << " desktop colors=" << screen_stats.colors << " print colors=" << printed_stats.colors
+                  << " selection='" << selected.value_or("<error>") << "'"
+                  << " desktop samples=" << screen[0].color << ',' << screen[1].color
+                  << " print samples=" << printed[0].color << ',' << printed[1].color
+                  << ' ' << screen_error << ' ' << print_error << '\n';
+        check(screen_ok && print_ok && view->paint_count() == count, label + " captures without repainting");
+        check(!::PtInRect(&damage, POINT{screen[0].x, screen[0].y}) &&
+                  !::PtInRect(&damage, POINT{screen[1].x, screen[1].y}),
+              label + " samples outside the damage rectangle");
+        const size_t unselected = selection == "Old" ? 1 : 0;
+        check(screen_ok && (black ? screen_stats.colors == 1 && screen[0].color == RGB(0, 0, 0) :
+                                    screen_stats.colors > 1 && screen[unselected].color == old_color &&
+                                    screen[1 - unselected].color != old_color),
+              label + " desktop shows the expected black fallback or selection");
+        check(print_ok && screen[0].color == printed[0].color && screen[1].color == printed[1].color &&
+                  (black ? printed_stats.colors == 1 : printed_stats.colors > 1),
+              label + " WM_PRINTCLIENT agrees with the painted window");
+        check(selected == selection, label + " selection text agrees with the painted window");
+        check(viewport && (black ? viewport->empty() : viewport->contains("Old header")),
+              label + " viewport text agrees with the painted window");
+    };
+    ::SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    check(send_and_paint(long_preview, "failure-long"), "paint the frame used for Direct2D failure injection");
+    check(view->set_selection(1, 1, 1, 3).has_value(), "select the first word before the failure");
+    paint_view();
+    capture_paint_state("normal", false, "Old");
+    check(send(short_header, "failure-partial") && view->set_selection(1, 5, 1, 10).has_value(),
+          "queue a different selection while retaining the old grid");
+    fail_next_paint = true;
+    const bool failure_dispatched = repaint_damage("failure");
+    const bool failure_consumed = !std::exchange(fail_next_paint, false);
+    check(failure_dispatched && failure_consumed,
+          "one on-screen Direct2D paint consumed the injected failure");
+    capture_paint_state("failed", true, "");
+    check(send(long_preview, "failure-recovered"), "the next valid frame is ready after the failure");
+    repaint_damage("recovery");
+    capture_paint_state("recovered", false, "header");
+    view->clear_selection();
+#endif
 
     ::SendMessageW(view->hwnd(), WM_DPICHANGED, MAKEWPARAM(192, 192), 0);
     size_probe();

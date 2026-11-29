@@ -25,12 +25,13 @@ struct Sample {
     COLORREF color = CLR_INVALID;
 };
 
-enum class Method { PrintWindow, PrintClient };
+enum class Method { PrintWindow, PrintClient, Desktop };
 
 // Captures hwnd, writes a PNG, and returns pixel statistics. PrintClient sends
 // WM_PRINTCLIENT synchronously to isolate the off-screen paint path.
+// initial_rgb seeds the destination bitmap as 0xRRGGBB.
 bool window(HWND hwnd, const std::filesystem::path& png, Stats& out_stats, std::string& error,
-            std::span<Sample> samples = {}, Method method = Method::PrintWindow);
+            std::span<Sample> samples = {}, Method method = Method::PrintWindow, uint32_t initial_rgb = 0);
 
 bool write_stats(const std::filesystem::path& path, const Stats& stats, std::string& error);
 

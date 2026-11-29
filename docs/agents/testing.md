@@ -51,6 +51,13 @@ Once a hidden-cursor frame is on screen, the test queues another footer and
 reads the viewport, drags a mouse selection and captures `WM_PRINTCLIENT`
 before dispatching `WM_PAINT`. All three must still show the painted footer.
 
+On MinGW the same test injects one failed renderer call during `WM_PAINT`.
+It triggers failure and recovery with a small damage rectangle and samples
+outside it. The black fallback must overwrite a nonblack `WM_PRINTCLIENT`
+destination.
+The `09-*` PNGs and test output compare the visible desktop crop, `WM_PRINTCLIENT`
+and selection before failure, during the black fallback and after recovery.
+
 At the current DPI and at 192 DPI the test compares the complete short sentence
 with a same-DPI reference and checks its final `n.` against independently drawn
 glyphs. Both counter frames must show the complete sentence. The PNGs and pixel
