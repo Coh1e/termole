@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(Termole VERSION 0.1.0 LANGUAGES C CXX)
+project(Termole VERSION 0.1.1 LANGUAGES C CXX)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
   include(CTest)
