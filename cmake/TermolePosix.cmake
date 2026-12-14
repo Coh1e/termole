@@ -42,7 +42,7 @@ else()
   if(NOT TERMOLE_GHOSTTY_VT_LIBRARY)
     message(FATAL_ERROR
       "Linux libghostty-vt.a not found under ${TERMOLE_GHOSTTY_VT_ROOT}/lib. "
-      "See docs/cross-platform-build.md.")
+      "Set TERMOLE_GHOSTTY_VT_ROOT to the installation prefix.")
   endif()
 
   add_library(ghostty_vt STATIC IMPORTED)

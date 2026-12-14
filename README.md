@@ -1,52 +1,52 @@
 # Termole
 
-## 产品基线
+Termole 是面向 Windows 11 x64 的原生终端。你可以在窗口中运行 Shell 和 TUI，也可以从脚本打开一次性交互窗口，拿到结果后继续工作。
 
-Termole 让已有 CLI/TUI 进入桌面工作流。轻量独立终端用于启动 Shell、运行 TUI、输入和复制粘贴。TUI Applet 为一次任务打开交互窗口：外部程序负责交互，调用脚本提供输入、接收结果并继续工作流。
+**项目状态**　Zig 重写已确定[设计规格](SPEC.md)，尚未提供 `build.zig`。下文的安装、运行和构建步骤适用于仓库中保留的 C/C++ 版本。新版 CLI、配置和脚本接口可能变化。
 
-Windows 优先验收。首个 Applet 由 PowerShell 冷启动 fzf 浮窗，支持搜索、文本预览、选择和取消，并测量从调用到可输入的耗时。轻量终端须在 Windows、Linux 和 macOS 上验证基本交互。其他平台的 Applet、跨进程托管、预热和 Sixel 图片预览留待后续。[Windows Applet 规格](https://github.com/Coh1e/termole/issues/31)
+## 三种使用场景
 
-插件宿主列入后续交付计划。Termole 计划通过嵌入的 QuickJS 执行 JavaScript 插件，以扩展终端工作流。接口边界见[QuickJS 插件与原生 SDK 的定位](docs/adr/0018-quickjs-plugins.md)。
+| 场景 | 谁发起 | 数据如何流动 |
+| --- | --- | --- |
+| Terminal | 用户打开终端 | 在窗口中输入命令，查看 Shell 或 TUI 的输出 |
+| Pipe | 用户触发终端快捷键 | 把终端文本单向发送给外部命令，例如用编辑器打开选中的路径 |
+| Applet | 脚本或桌面程序 | 调用方向 TUI 发送数据，用户在独立窗口交互，结果返回调用方 |
 
-长期架构借鉴 foot 的客户端／服务端分工，支持启动后精细定制。[原生视图定制](docs/adr/0017-native-embedding.md)规定每个视图的字体、字号、配色和内边距行为。Termole 不开发 SSH Sessions 管理器。
+例如，PowerShell 可以把文件名交给 fzf。Termole 提供交互窗口，fzf 负责搜索和选择。选定文件后，PowerShell 拿到路径，可以继续打开编辑器或执行其他操作。
 
-视图采用原生渲染和 Quiet Native 视觉，追求 Ghostty 式开箱即用的字体体验，包括系统字体发现、缺字回退和缩放后的网格对齐。性能目标包括快速冷启动、小分发体积、低空闲内存和接近零的空闲 CPU 占用。
+## 试用现有 Windows 版本
 
-插件宿主的交付方案采用静态内置 QuickJS 的标准包，并计划仅在配置显式启用本地插件时创建运行时。长期支持基于会话和视图的终端扩展。需要理解当前命令行的功能由相应 Shell 集成提供，CMD 的集成方式待定。
-
-重构遵循[跨平台 C 核心与 CMake 决策](docs/adr/0016-portable-c-core.md)。独立启动、`-e`、`--stdio` 和两种场景使用的配置保持兼容，包括脚本依赖的字节、等待和退出状态。SDK ABI 3、本地会话重连、Pipe 动作和已有脚本接口按[兼容参考](docs/README.md#兼容参考)维护；停用、删除或破坏兼容须逐项确认。
-
-## 快速开始
-
-从 [GitHub Latest Release](https://github.com/Coh1e/termole/releases/latest) 下载 Windows x64 便携 ZIP。解压后，在包含 `bin` 和 `share` 的目录打开 Windows PowerShell 5.1，再运行以下命令启动默认 Shell。
+从 [GitHub Releases](https://github.com/Coh1e/termole/releases/latest) 下载 Windows x64 便携 ZIP，解压后在含有 `bin` 和 `share` 的目录打开 Windows PowerShell 5.1。运行以下命令启动默认 Shell。
 
 ~~~powershell
 .\bin\termole.exe
 ~~~
 
-要预览并选择文件，请单独安装 [fzf](https://github.com/junegunn/fzf)，将 `fzf.exe` 所在目录加入 `PATH`。在同一个 PowerShell 中确认 fzf 可用，再启动包内示例：
+要试用文件选择示例，请先安装 [fzf](https://github.com/junegunn/fzf)，把 `fzf.exe` 所在目录加入 `PATH`。回到解压目录运行以下命令。
 
 ~~~powershell
 fzf --version
-.\share\termole\examples\select-file.ps1 -Directory .
+$file = .\share\termole\examples\select-file.ps1 -Directory .
+$file
 ~~~
 
-输入文件名的一部分筛选，右侧会显示当前文件的预览。按 Enter 确认后，脚本将完整文件路径输出到 PowerShell。按 Esc 取消。将 `-Directory .` 中的 `.` 换成其他目录即可在该目录的直属文件中选择。
+输入文件名的一部分筛选当前目录的文件。按 Enter 确认后，脚本返回完整路径。按 Esc 取消。
 
-## 从源码构建
+## 从源码构建现有版本
 
-如果从 Windows 源码仓库开始，先按[跨平台构建说明](docs/cross-platform-build.md#windows-构建)准备工具，配置好 NMake 和 MinGW-w64 后，从项目根目录运行：
+准备 x64 MinGW-w64（GCC、G++、windres）、MSYS2 make 和 CMake 3.28 或更新版本。将便携 CMake 解压到 `.local/toolchains/cmake/`，确保版本子目录下有 `bin/cmake.exe`，或设置 `TERMOLE_CMAKE` 指向已有的 `cmake.exe`。仓库脚本无需将 CMake 加入 `PATH`。
 
-~~~bash
-cmake --workflow --preset windows-mingw
-~~~
-
-构建完成后，在项目根目录的 PowerShell 中启动：
+在仓库根目录运行以下 PowerShell 命令。按实际安装位置调整 MinGW-w64 前缀。
 
 ~~~powershell
-.\.local\build\nmake-debug\bin\termole.exe
+$env:MINGW_PREFIX = "C:/msys64/mingw64"
+$env:PATH = "$env:MINGW_PREFIX/bin;$env:PATH"
+.\scripts\cmake.ps1 --workflow --preset windows-mingw
+.\.local\build\msys-debug\bin\termole.exe
 ~~~
 
-## 文档
+## Zig 版方向
 
-从[文档索引](docs/README.md)查找命令行用法、设置、各平台构建、Windows SDK、产品设计、验证方法和当前规格。
+新版计划默认独立运行，也可由 Server 统一托管多个单终端窗口。Terminal 和 Applet 将共享 libghostty-vt 与 Windows 原生渲染。常用设置通过 TOML 调整，深度定制可启用 QuickJS，使用 JavaScript 控制窗口、会话和交互行为。
+
+[设计与验收标准](SPEC.md) · [开发与验证规则](AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

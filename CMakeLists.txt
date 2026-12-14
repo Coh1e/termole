@@ -88,11 +88,7 @@ if(TERMOLE_BUILD_APP)
       DESTINATION share/termole/examples)
   endif()
   install(DIRECTORY include/termole DESTINATION include)
-  install(FILES README.md GLOSSARY.md THIRD_PARTY_NOTICES.md LICENSE DESTINATION .)
-  install(FILES docs/README.md docs/cli.md docs/config.md docs/sdk.md
-    docs/cross-platform-build.md DESTINATION docs)
-  install(DIRECTORY docs/adr DESTINATION docs FILES_MATCHING PATTERN "*.md")
-  install(FILES docs/agents/testing.md DESTINATION docs/agents)
+  install(FILES README.md SPEC.md AGENTS.md THIRD_PARTY_NOTICES.md LICENSE DESTINATION .)
   install(EXPORT termoleTargets
     FILE termoleTargets.cmake
     NAMESPACE Termole::

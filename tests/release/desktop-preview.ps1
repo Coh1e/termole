@@ -128,14 +128,16 @@ try {
     Write-Host "Historical mixed frame: $($report.control.ResiduePixels) old pixels at $($report.control.FirstShortMs) ms"
     $env:PATH = $fzfFile.DirectoryName + ';' + $previousPath
     $files = [IO.Directory]::CreateDirectory("$Evidence/files").FullName
-    foreach ($name in 'GLOSSARY.md','LICENSE','README.md','THIRD_PARTY_NOTICES.md') {
+    # AGENTS sorts before LICENSE. The historical pixel classifier calls the first long preview GLOSSARY.
+    $firstLong = 'AGENTS.md'
+    foreach ($name in $firstLong,'LICENSE','README.md','THIRD_PARTY_NOTICES.md') {
         Copy-Item -LiteralPath (Join-Path $Package $name) -Destination (Join-Path $files $name)
     }
     [IO.File]::WriteAllText((Join-Path $files $short), 'The lighthouse turns amber at noon.',
                             [Text.UTF8Encoding]::new($false))
 
     $refs = @{}
-    foreach ($name in 'GLOSSARY.md','LICENSE',$short,$glyphs) {
+    foreach ($name in $firstLong,'LICENSE',$short,$glyphs) {
         $single = [IO.Directory]::CreateDirectory("$Evidence/single-$name").FullName
         $singleFile = Join-Path $single $name
         if ($name -eq $glyphs) {
@@ -167,10 +169,10 @@ try {
         Short = (Join-Path $refs[$short].frames 'surface-0000.bmp')
         Glyphs = (Join-Path $refs[$glyphs].frames 'surface-0000.bmp')
         License = (Join-Path $refs['LICENSE'].frames 'surface-0000.bmp')
-        Glossary = (Join-Path $refs['GLOSSARY.md'].frames 'surface-0000.bmp')
+        Glossary = (Join-Path $refs[$firstLong].frames 'surface-0000.bmp')
     }
     for ($i = 1; $i -le 6; $i++) {
-        $scene = Read-DesktopPreview "switch-$i" $files $short $refs['GLOSSARY.md'].signature -SwitchFile
+        $scene = Read-DesktopPreview "switch-$i" $files $short $refs[$firstLong].signature -SwitchFile
         $record = [ordered]@{ attempt=$i; captureExit=$scene.captureExit; outputVerified=$scene.outputVerified
             status='inconclusive'; reason=$scene.reason }
         $report.attempts += $record
@@ -198,7 +200,7 @@ try {
     }
     if ($report.status -ne 'passed') {
         $report.status = 'inconclusive'
-        throw "No complete GLOSSARY to LICENSE to short desktop transition in $($report.attempts.Count) attempts."
+        throw "No complete $firstLong to LICENSE to short desktop transition in $($report.attempts.Count) attempts."
     }
 } catch {
     if ($report.status -eq 'running') { $report.status = 'failed' }

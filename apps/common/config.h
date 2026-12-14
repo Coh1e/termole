@@ -81,7 +81,7 @@ struct PipeBinding {
 // "pipe.scrollback".
 std::wstring pipe_action_name(PipeAction action);
 
-// Parses the chord syntax documented in docs/config.md. On failure, detail
+// Parses a key chord. On failure, detail
 // explains the problem without repeating the original text.
 std::optional<KeyChord> parse_key_chord(std::wstring_view text, std::wstring& detail);
 std::wstring format_key_chord(const KeyChord& chord);
