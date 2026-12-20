@@ -23,7 +23,8 @@ foreach(path IN ITEMS include/termole/termole.h include/termole/termole.hpp
     "lib/${Library}" lib/ghostty-vt-static.lib lib/cmake/termole/termoleConfig.cmake
     lib/cmake/termole/termoleConfigVersion.cmake lib/cmake/termole/termoleTargets.cmake
     share/termole/examples/sdk-host/CMakeLists.txt share/termole/examples/sdk-host/main.cpp
-    README.md SPEC.md AGENTS.md THIRD_PARTY_NOTICES.md LICENSE)
+    README.md docs/README.md docs/design/README.md docs/design/terminal.md
+    docs/plan/README.md docs/agents/testing.md AGENTS.md THIRD_PARTY_NOTICES.md LICENSE)
   if(NOT EXISTS "${package}/${path}")
     message(FATAL_ERROR "Missing installed SDK file: ${path}")
   endif()

@@ -1,5 +1,7 @@
 # Termole
 
+[项目文档](docs/README.md)
+
 Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，也可以从脚本打开交互窗口，通过 Applet 收发数据并取得退出状态。
 
 ## 下载并运行 v0.2.1
