@@ -1,26 +1,38 @@
 # Termole
 
-Termole 是面向 Windows 11 x64 的原生终端。你可以在窗口中运行 Shell 和 TUI，也可以从脚本打开一次性交互窗口，拿到结果后继续工作。
+Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，也可以从脚本打开交互窗口，通过 Applet 收发数据并取得退出状态。
 
-## 下载并运行 v0.2.0
+## 下载并运行 v0.2.1
 
-下载 [Windows 11 x64 便携包](https://github.com/Coh1e/termole/releases/download/v0.2.0/termole-0.2.0-windows-x86_64.zip)，完整解压后双击 `bin\termole.exe` 启动默认 Shell。也可在解压目录打开 PowerShell，检查版本并启动命令提示符。
+[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.1/termole.exe)
+
+只需下载这一个文件，双击即可打开默认 Shell。无需安装或解压。目标系统为 Windows 10 1809 及以上版本（x64），已在 Windows 11 x64 验证，Windows 10 1809 和早期 Windows 11 尚未实机验证。
+
+在下载目录打开 PowerShell，可检查版本、查看许可或指定 Shell。
 
 ~~~powershell
-.\bin\termole.exe --version
-.\bin\termole.exe -- cmd.exe
+.\termole.exe --version
+.\termole.exe --licenses
+.\termole.exe -- cmd.exe
 ~~~
 
-Zig 版提供终端窗口、Applet 数据通道、多窗口 Server 和离线回放工具。旧版文件选择示例仅适用于 v0.1.1。与 foot 1.28.0 的差异见[功能对照](https://github.com/Coh1e/termole/blob/v0.2.0/PLAN.md)。
+首次启动终端时，程序会在用户临时目录的 `Termole-ConPTY-1.25.261109001` 子目录中展开内嵌的微软运行库，加载前逐字节核对。缓存不可用时回退到系统 ConPTY，部分终端控制序列可能被系统拦截。
+
+交互式 CMD 需要等待进程结束时，请用 `start "" /wait termole.exe -- cmd.exe`。在 PowerShell 中可用 `(Start-Process .\termole.exe -ArgumentList "--","cmd.exe" -Wait -PassThru).ExitCode`。脚本调用 Applet 时请直接启动进程，连接标准流并等待进程结束。
+
+[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.1) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.1/PLAN.md)
 
 ## 构建和测试 Zig 版
 
-在 Windows 11 x64 上使用 Zig 0.17.1，在仓库根目录执行以下 PowerShell 命令。首次构建需要联网获取 libghostty-vt 1.0.1。
+在 Windows x64 上使用 Zig 0.17.1，在仓库根目录执行以下 PowerShell 命令。首次构建需要联网获取 libghostty-vt 1.0.1。
 
 ~~~powershell
+zig build single -Doptimize=ReleaseSafe -p zig-single
 zig build test install
-"old`r$([char]27)[Knew" | .\zig-out\bin\vt-replay.exe
+"old`r$([char]27)[Knew" | zig build replay
 ~~~
+
+单文件发布只取 `zig-single\bin\termole.exe`。离线回放工具通过 `zig build replay` 调用。
 
 以下专项测试可单独运行。
 
@@ -32,8 +44,6 @@ zig build test install
 - `zig build test-applet-reload` 启动两个 Applet，连续重载脚本两次，核对任务 ID、二进制输出、写入完成通知、EOF、诊断和退出码。每次执行都会重新启动测试进程。
 
 完整的 `zig build test` 包含窗口像素检查，需在可用的交互式桌面上运行。集成测试会记录 Sixel 截图失败并继续检查后续交互，最终仍报告失败。
-
-构建会把微软 ConPTY 1.25 的 `conpty.dll` 和 `OpenConsole.exe` 安装到 `zig-out\bin`。移动 Zig 版 `termole.exe` 时，请把这两个文件放在同一目录，并保留 `zig-out\licenses` 中的许可文件。
 
 示例先写入 `old`，再回到行首、擦除并写入 `new`，预期输出为 `new`。回放工具使用 80 列、24 行的网格，在标准输入结束后输出纯文本，供开发测试使用。它不会启动 Shell 或打开窗口。
 
@@ -1188,4 +1198,4 @@ $env:PATH = "$env:MINGW_PREFIX/bin;$env:PATH"
 
 新版默认独立运行，也可由 Server 托管多个单终端窗口。Terminal 和 Applet 共享 libghostty-vt 与 Windows 原生渲染。常用设置通过 TOML 调整，深度定制可启用 QuickJS，使用 JavaScript 控制窗口、会话和交互行为。
 
-[设计与验收标准](https://github.com/Coh1e/termole/blob/v0.2.0/SPEC.md) · [开发与验证规则](https://github.com/Coh1e/termole/blob/v0.2.0/AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+[设计与验收标准](https://github.com/Coh1e/termole/blob/v0.2.1/SPEC.md) · [开发与验证规则](https://github.com/Coh1e/termole/blob/v0.2.1/AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

@@ -20,9 +20,9 @@ The SHA-256 of the original package is
 `3D77F535DF848E44225C2A8912AC844FECB23F3057732B639F3034B587496F09`.
 The unmodified import library `conpty.lib`, `conpty.dll` and
 `OpenConsole.exe` are in `third_party/conpty/1.25.261109001/`.
-The build installs the DLL and console host alongside the executable and
+The standalone executable embeds the DLL and console host, extracts them to the user cache at runtime and includes
 the [upstream license](https://github.com/microsoft/terminal/blob/v1.25.3131.0/LICENSE)
-at `licenses/conpty.txt`.
+in `termole.exe --licenses`.
 
 ## Microsoft Terminal EchoCon (MIT)
 

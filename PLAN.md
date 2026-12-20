@@ -1,6 +1,6 @@
 # Termole Zig 重写计划
 
-在 Windows 11 x64 上用 Zig 实现 foot 可迁移功能与 [SPEC.md](SPEC.md) 所列能力的超集。用户可以独立运行 Shell 和 TUI，也可以从桌面工作流调用 Applet，通过标准流交换数据并取得退出状态。
+在 Windows 10 1809 及以上 x64 系统上用 Zig 实现 foot 可迁移功能与 [SPEC.md](SPEC.md) 所列能力的超集。用户可以独立运行 Shell 和 TUI，也可以从桌面工作流调用 Applet，通过标准流交换数据并取得退出状态。
 
 ## 已确认范围
 
@@ -420,7 +420,12 @@ V 表中每个序列按起始行列出，连续同类项共用一行。本阶段
 
 最终检查包括 `zig fmt --check`、`zig build test-vt`（206/206）、`zig build test-render test-session`（28/28、29/29）和 `zig build test install`（70/70 步，窗口 168 项通过、1 项跳过）。独立剪贴板测试仍受私有窗口站权限限制，不属于本阶段 45 项。
 
-## 本阶段：发布 Windows 11 x64 正式版 v0.2.0
+## v0.2.1 单文件发行
+
+- `zig build single test -Doptimize=ReleaseSafe -p dist` 通过 66/66 步，404 项通过，独立剪贴板测试未在本次常规套件中运行。Windows 11 x64 上通过 Shell 启动，默认 cmd.exe 可见，未新增 Windows Terminal，CLI 返回 42。运行库按需展开，系统 ConPTY 作为后备。
+- 最低目标调整为 Windows 10 1809 x64，尚未在该版本与早期 Windows 11 实机验证。GUI 子系统下交互式 CMD 的同步调用请使用 `start "" /wait`。
+
+## 已发布：Windows 11 x64 正式版 v0.2.0
 
 - [x] 从 abb6a2c 的 Git 快照以 Zig 0.17.1 和 ReleaseSafe 构建，目标为 x86_64 Windows GNU 基线。包内含项目许可、第三方声明和四份依赖许可。后续仅调整 README 与计划记录。
   - 不依赖桌面截图的专项回归 42/42 步通过，实际运行 99/99 项通过，另有缓存命中。覆盖输入、内存渲染、脚本、托管及 Applet 重载。

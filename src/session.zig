@@ -1,7 +1,8 @@
 const std = @import("std");
 const win = std.os.windows;
 const H = win.HANDLE;
-const Coord = extern struct { x: i16, y: i16 };
+const pty = @import("conpty.zig");
+const Coord = pty.Coord;
 const Startup = extern struct { info: win.STARTUPINFOW, attributes: H };
 
 extern "kernel32" fn CreatePipe(*H, *H, ?*anyopaque, u32) i32;
@@ -13,9 +14,6 @@ extern "kernel32" fn ResetEvent(H) i32;
 extern "kernel32" fn GetCurrentProcess() H;
 extern "kernel32" fn GetFullPathNameW([*:0]const u16, u32, ?[*]u16, ?*?[*]u16) u32;
 extern "kernel32" fn DuplicateHandle(H, H, H, *H, u32, i32, u32) i32;
-extern fn ConptyCreatePseudoConsole(Coord, H, H, u32, *H) i32;
-extern fn ConptyResizePseudoConsole(H, Coord) i32;
-extern fn ConptyClosePseudoConsole(H) void;
 extern "kernel32" fn InitializeProcThreadAttributeList(?H, u32, u32, *usize) i32;
 extern "kernel32" fn DeleteProcThreadAttributeList(H) void;
 extern "kernel32" fn UpdateProcThreadAttribute(H, u32, usize, H, usize, ?H, ?*usize) i32;
@@ -278,6 +276,7 @@ pub const Session = struct {
     writer: *InputWriter,
     output: H,
     console: H,
+    runtime: pty.Runtime,
     process: H,
     job: H,
     reader: std.Thread,
@@ -321,8 +320,10 @@ pub const Session = struct {
         defer _ = CloseHandle(child_out);
 
         var console: H = undefined;
-        if (ConptyCreatePseudoConsole(size, child_in, child_out, 0, &console) < 0) return error.ConsoleFailed;
-        errdefer ConptyClosePseudoConsole(console);
+        const runtime = pty.Runtime.init();
+        errdefer runtime.deinit();
+        if (runtime.create(size, child_in, child_out, 0, &console) < 0) return error.ConsoleFailed;
+        errdefer runtime.close(console);
         var bytes: usize = 0;
         var job = CreateJobObjectW(null, null) orelse return error.JobCreationFailed;
         errdefer _ = CloseHandle(job);
@@ -391,7 +392,7 @@ pub const Session = struct {
             try owners.check();
             if (ResumeThread(pi.hThread) == 0xffffffff) return error.ResumeFailed;
         }
-        return .{ .input = input, .writer = writer, .output = output, .console = console, .process = pi.hProcess, .job = job, .reader = reader.? };
+        return .{ .input = input, .writer = writer, .output = output, .console = console, .runtime = runtime, .process = pi.hProcess, .job = job, .reader = reader.? };
     }
 
     fn drain(output: H, sink: anytype) void {
@@ -422,7 +423,7 @@ pub const Session = struct {
     }
 
     pub fn resize(self: *const Session, cols: u16, rows: u16) !void {
-        if (ConptyResizePseudoConsole(self.console, try geometry(cols, rows)) < 0) return error.ResizeFailed;
+        if (self.runtime.resize(self.console, try geometry(cols, rows)) < 0) return error.ResizeFailed;
     }
 
     pub fn wait(self: *const Session, timeout_ms: u32) !u32 {
@@ -458,7 +459,8 @@ pub const Session = struct {
         _ = WaitForSingleObject(self.process, 5000);
         self.writer.destroy();
         _ = CloseHandle(self.input);
-        ConptyClosePseudoConsole(self.console);
+        self.runtime.close(self.console);
+        self.runtime.deinit();
         self.reader.join();
         _ = CloseHandle(self.output);
         _ = CloseHandle(self.process);

@@ -16,6 +16,27 @@ extern "kernel32" fn OpenProcess(u32, i32, u32) ?H;
 extern "kernel32" fn GetProcessTimes(H, *u64, *u64, *u64, *u64) i32;
 extern "kernel32" fn CloseHandle(H) i32;
 extern "kernel32" fn ExitProcess(u32) noreturn;
+extern "kernel32" fn AttachConsole(u32) i32;
+extern "kernel32" fn GetStdHandle(u32) ?H;
+extern "kernel32" fn SetStdHandle(u32, H) i32;
+extern "kernel32" fn GetFileType(H) u32;
+extern "ole32" fn CoInitializeEx(?*anyopaque, u32) i32;
+extern "ole32" fn CoUninitialize() void;
+
+fn attachCaller() void {
+    // AttachConsole can replace standard handles. Keep redirected pipes and
+    // files, including independent stderr for Applet diagnostics.
+    const slots = [_]u32{ 0xfffffff6, 0xfffffff5, 0xfffffff4 };
+    var saved: [3]?H = @splat(null);
+    for (slots, &saved) |slot, *dst| {
+        const handle = GetStdHandle(slot) orelse continue;
+        if (GetFileType(handle) != 0) dst.* = handle;
+    }
+    if (AttachConsole(0xffffffff) == 0) return;
+    for (slots, saved) |slot, item| {
+        if (item) |handle| _ = SetStdHandle(slot, handle);
+    }
+}
 
 fn created(process: H) !u64 {
     var times: [4]u64 = undefined;
@@ -47,6 +68,11 @@ fn nextOption(args: *std.process.Args.Iterator.Windows, start: *usize) ?[:0]cons
 }
 
 fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) anyerror!u32 {
+    // The Windows 10 1809 ICU entry points require COM on each calling
+    // thread. Server requests run on independent window threads.
+    const com = CoInitializeEx(null, 2);
+    if (com < 0 and com != @as(i32, @bitCast(@as(u32, 0x80010106)))) return error.ComInitializationFailed;
+    defer if (com >= 0) CoUninitialize();
     var args = try std.process.Args.Iterator.Windows.init(a, line);
     defer args.deinit();
     _ = args.next();
@@ -171,6 +197,13 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         try std.Io.File.stdout().writeStreamingAll(io, "termole " ++ @import("metadata").version ++ "\n");
         return 0;
     }
+    if (std.mem.eql(u8, mode, "--licenses")) {
+        if (peer != null or args.next() != null) return error.Usage;
+        inline for (.{ "project-license", "notices", "vt-license", "js-license", "toml-license", "console-license" }) |name| {
+            try std.Io.File.stdout().writeStreamingAll(io, "\n--- " ++ name ++ " ---\n" ++ @embedFile(name) ++ "\n");
+        }
+        return 0;
+    }
     if (std.mem.eql(u8, mode, "--help") or std.mem.eql(u8, mode, "-h")) {
         if (peer != null) return error.Usage;
         try std.Io.File.stdout().writeStreamingAll(io, "termole --server [--print-pid FILE|1|2]\n-s, --server    -p, --print-pid FILE|1|2\ntermole --client PID [OPTIONS...]\n" ++ usage ++
@@ -178,7 +211,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
             "-W, --window-size-chars COLSxROWS    -w, --window-size-pixels WIDTHxHEIGHT\n" ++
             "-m, --maximized    -F, --fullscreen    -L, --login-shell\n" ++
             "-d, --log-level info|warning|error|none    -l, --log-colorize[=never|always|auto]\n" ++
-            "-S, --log-no-syslog (Server only)    -h, --help    -v, --version\n");
+            "-S, --log-no-syslog (Server only)    -h, --help    -v, --version    --licenses\n");
         return 0;
     }
     if (std.mem.eql(u8, mode, "reload")) {
@@ -232,6 +265,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
 }
 
 pub fn main(init: std.process.Init) void {
+    attachCaller();
     log.init();
     const code = run(init.io, init.arena.allocator(), init.minimal.args.vector, null) catch |err| {
         if (err == error.Usage) {

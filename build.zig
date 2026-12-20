@@ -2,9 +2,9 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag != .windows or b.graph.host.result.cpu.arch != .x86_64)
-        @panic("Termole requires Windows 11 x64");
+        @panic("Termole requires Windows 10 1809 x64 or later");
     // A portable build must not depend on the build machine's CPU extensions.
-    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu, .cpu_model = .baseline });
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .os_version_min = .{ .windows = .win10_rs5 }, .abi = .gnu, .cpu_model = .baseline });
     const optimize = b.standardOptimizeOption(.{});
     const root = b.dependency("ghostty", .{}).path("");
     b.installFile("LICENSE", "LICENSE");
@@ -33,7 +33,13 @@ pub fn build(b: *std.Build) void {
     vt.addImport("metadata", metadata_module);
     vt.addObjectFile(root.path(b, "lib/ghostty-vt-static.lib"));
     vt.linkSystemLibrary("ntdll", .{});
-    vt.linkSystemLibrary("icu", .{});
+    vt.linkSystemLibrary("bcrypt", .{});
+    // Windows 10 1809 ships the ICU common API in icuuc.dll.
+    const icu_def = b.addWriteFiles().add("icuuc.def", "LIBRARY icuuc.dll\nEXPORTS\nu_charType\nu_hasBinaryProperty\nu_isupper\nu_islower\nu_foldCase\nu_toupper\nubrk_open\nubrk_next\nubrk_close\n");
+    const icu = b.addSystemCommand(&.{ b.graph.zig_exe, "dlltool", "-m", "i386:x86-64", "-d" });
+    icu.addFileArg(icu_def);
+    icu.addArg("-l");
+    vt.addObjectFile(icu.addOutputFileArg("icuuc.lib"));
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = vt }));
     const test_step = b.step("test", "Run all tests including desktop pixel checks");
     const vt_step = b.step("test-vt", "Run VT tests and the ConPTY protocol probe");
@@ -45,11 +51,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     session.addImport("vt", vt);
-    const conpty = "third_party/conpty/1.25.261109001";
-    session.addObjectFile(b.path(conpty ++ "/conpty.lib"));
-    b.installBinFile(conpty ++ "/conpty.dll", "conpty.dll");
-    b.installBinFile(conpty ++ "/OpenConsole.exe", "OpenConsole.exe");
-    b.installFile(conpty ++ "/LICENSE", "licenses/conpty.txt");
+    const conpty = "third_party/conpty/1.25.261109001/";
+    session.addAnonymousImport("console-host", .{ .root_source_file = b.path(conpty ++ "OpenConsole.exe") });
+    session.addAnonymousImport("console-dll", .{ .root_source_file = b.path(conpty ++ "conpty.dll") });
+    session.linkSystemLibrary("bcrypt", .{});
     session.linkSystemLibrary("kernel32", .{});
     const session_tests = b.addRunArtifact(b.addTest(.{ .root_module = session }));
     test_step.dependOn(&session_tests.step);
@@ -160,7 +165,7 @@ pub fn build(b: *std.Build) void {
     const hosted_check = b.addRunArtifact(hosted);
     // Keep helper icon files inside the test workspace, including when the
     // launcher supplies a package-private Windows temporary directory.
-    const icon_tmp = b.root.joinString(b.allocator, ".zig-cache") catch @panic("OOM");
+    const test_tmp = b.root.joinString(b.allocator, ".zig-cache") catch @panic("OOM");
     const module_files = b.addWriteFiles();
     _ = module_files.add("project/init.js", "throw Error('unexpected project script');");
     _ = module_files.add("init.js", "if (globalThis.loaded) throw Error('duplicate import'); globalThis.loaded = true;");
@@ -321,7 +326,8 @@ pub fn build(b: *std.Build) void {
     const hosted_io = b.addRunArtifact(hosted);
     hosted_io.addArg("--no-capture");
     for ([_]*std.Build.Step.Run{ hosted_check, hosted_io }) |step| {
-        step.setEnvironmentVariable("TMP", icon_tmp);
+        // Window focus and delivery of ConPTY output vary between runs.
+        step.has_side_effects = true;
         step.addArtifactArg(app);
         for (hosted_files) |file| step.addFileArg(file);
         step.expectExitCode(0);
@@ -330,10 +336,19 @@ pub fn build(b: *std.Build) void {
     }
     b.step("test-hosted", "Run Server, Applet and Pipe integration checks without pixel capture").dependOn(&hosted_io.step);
     test_step.dependOn(&hosted_check.step);
-    for ([_][]const u8{ "icu", "winhttp", "ws2_32", "user32", "imm32", "ole32", "advapi32", "shell32", "d2d1", "dwrite", "d3d11", "dxguid", "shcore", "dwmapi", "gdi32" }) |lib| app.root_module.linkSystemLibrary(lib, .{});
+    for ([_][]const u8{ "winhttp", "ws2_32", "user32", "imm32", "ole32", "advapi32", "shell32", "d2d1", "dwrite", "d3d11", "dxguid", "shcore", "dwmapi", "gdi32" }) |lib| app.root_module.linkSystemLibrary(lib, .{});
     b.installArtifact(app);
+    app.subsystem = .windows;
+    b.step("single", "Install the standalone Termole executable only").dependOn(&b.addInstallFile(app.getEmittedBin(), "bin/termole.exe").step);
+    app.root_module.addAnonymousImport("console-license", .{ .root_source_file = b.path(conpty ++ "LICENSE") });
+    app.root_module.addAnonymousImport("project-license", .{ .root_source_file = b.path("LICENSE") });
+    app.root_module.addAnonymousImport("notices", .{ .root_source_file = b.path("THIRD_PARTY_NOTICES.md") });
+    app.root_module.addAnonymousImport("vt-license", .{ .root_source_file = b.path("third_party/libghostty-vt/LICENSE") });
+    app.root_module.addAnonymousImport("js-license", .{ .root_source_file = js.path(b, "LICENSE") });
+    app.root_module.addAnonymousImport("toml-license", .{ .root_source_file = toml.path(b, "LICENSE") });
     const window_test_exe = b.addTest(.{ .root_module = app.root_module });
     const window_tests = b.addRunArtifact(window_test_exe);
+    window_tests.has_side_effects = true;
     // Resolve the console probe relative to a test-only working directory.
     // The configuration tests also exercise relative src and tests paths.
     const fixtures = b.addWriteFiles();
@@ -359,7 +374,6 @@ pub fn build(b: *std.Build) void {
     delayed.has_side_effects = true;
     b.step("test-clipboard", "Verify delayed rendering on a private window station").dependOn(&delayed.step);
     b.step("test-input", "Verify URL labels, wheel accumulation and keyboard input through ConPTY").dependOn(&input_tests.step);
-    window_tests.setEnvironmentVariable("TMP", icon_tmp);
     test_step.dependOn(&window_tests.step);
     const cli = b.addRunArtifact(app);
     cli.addArgs(&.{ "applet", "--stderr", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());[Console]::Error.Write('diag');exit 37" });
@@ -526,16 +540,20 @@ pub fn build(b: *std.Build) void {
     aliases.expectStdOutEqual("cli-term\r\n");
     aliases.expectStdErrEqual("");
     test_step.dependOn(&aliases.step);
-    const test_path = b.fmt("{s};{s}", .{ b.root.joinString(b.allocator, conpty) catch @panic("OOM"), b.graph.environ_map.get("PATH") orelse "" });
     for ([_][]const u8{ "-v", "--version" }) |flag| {
         const version = b.addRunArtifact(app);
         version.addArgs(&.{ "--config", "not-loaded-for-version.toml", flag });
-        version.setEnvironmentVariable("PATH", test_path);
         version.expectExitCode(0);
         version.expectStdOutEqual("termole " ++ @import("build.zig.zon").version ++ "\n");
         version.expectStdErrEqual("");
         test_step.dependOn(&version.step);
     }
+    const licenses = b.addRunArtifact(app);
+    licenses.addArg("--licenses");
+    licenses.expectStdOutMatch("--- console-license ---");
+    licenses.expectStdErrEqual("");
+    licenses.expectExitCode(0);
+    test_step.dependOn(&licenses.step);
     const class_alias = b.addRunArtifact(app);
     class_alias.addArgs(&.{ "-C", "--class", "Termole.First", "--class=Termole.Second" });
     class_alias.expectExitCode(0);
@@ -565,7 +583,7 @@ pub fn build(b: *std.Build) void {
         proportional.expectExitCode(0);
         proportional.expectStdOutEqual("font\r\n");
         proportional.expectStdErrEqual(if (quiet) "" else "termole: Arial: primary font appears proportional (disable with tweak.font-monospace-warn=false)\n");
-        proportional.setEnvironmentVariable("PATH", test_path);
+        proportional.removeEnvironmentVariable("APPDATA");
         test_step.dependOn(&proportional.step);
     }
     const absent = b.addRunArtifact(app);
@@ -597,13 +615,12 @@ pub fn build(b: *std.Build) void {
         }),
     });
     replay.root_module.addImport("vt", vt);
-    // Test executables live in the Zig cache, outside the installed bin directory.
+    // Keep notifications and the extracted console runtime in the test cache.
     for ([_]*std.Build.Step.Run{ session_tests, window_tests, script_tests, input_tests, render_tests, modes, hosted_check, hosted_io, cli, scripted, cwd, bad_cwd, verify, rejected, detached, valid, layered, aliases, class_alias, bad_class, dimensions, absent, missing, invalid }) |run_step| {
-        run_step.setEnvironmentVariable("PATH", test_path);
-        run_step.addFileInput(b.path(conpty ++ "/conpty.dll"));
-        run_step.addFileInput(b.path(conpty ++ "/OpenConsole.exe"));
+        // The dedicated discovery probe supplies its own isolated profile.
+        run_step.setEnvironmentVariable("TMP", test_tmp);
+        run_step.removeEnvironmentVariable("APPDATA");
     }
-    b.installArtifact(replay);
     const run = b.addRunArtifact(replay);
     b.step("replay", "Read VT from stdin and write plain text").dependOn(&run.step);
     const bench = b.addRunArtifact(replay);

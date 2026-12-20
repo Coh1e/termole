@@ -5446,9 +5446,9 @@ const SearchOp = @import("bindings.zig").Search.Op;
 const Query = struct {
     const limit = 4096;
     const BreakIterator = opaque {};
-    extern "icu" fn ubrk_open(kind: i32, locale: [*:0]const u8, text: [*]const u16, len: i32, status: *i32) ?*BreakIterator;
-    extern "icu" fn ubrk_next(it: *BreakIterator) i32;
-    extern "icu" fn ubrk_close(it: *BreakIterator) void;
+    extern fn ubrk_open(kind: i32, locale: [*:0]const u8, text: [*]const u16, len: i32, status: *i32) ?*BreakIterator;
+    extern fn ubrk_next(it: *BreakIterator) i32;
+    extern fn ubrk_close(it: *BreakIterator) void;
 
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,

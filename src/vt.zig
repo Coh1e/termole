@@ -2574,10 +2574,10 @@ pub const Terminal = struct {
         // literally. For smart case, stream scalar values with their grid
         // offsets so folding never changes selection coordinates.
         const Smart = struct {
-            extern "icu" fn u_isupper(cp: i32) i8;
-            extern "icu" fn u_islower(cp: i32) i8;
-            extern "icu" fn u_foldCase(cp: i32, options: u32) i32;
-            extern "icu" fn u_toupper(cp: i32) i32;
+            extern fn u_isupper(cp: i32) i8;
+            extern fn u_islower(cp: i32) i8;
+            extern fn u_foldCase(cp: i32, options: u32) i32;
+            extern fn u_toupper(cp: i32) i32;
             const Entry = struct { cp: u32, prefix: usize, offset: u64 = 0 };
             const Match = struct { first: u64, last: u64, ordinal: usize };
             const capacity = 65536;
