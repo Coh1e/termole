@@ -1,4 +1,7 @@
 /.local/
+/.zig-cache/
+/zig-out/
+/zig-pkg/
 /build/
 /out/
 /CMakeUserPresets.json

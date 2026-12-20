@@ -1,5 +1,9 @@
 # Third-party code and dependencies
 
+The Zig build uses [tomlc17 R261116](https://github.com/cktan/tomlc17/tree/bfc5b9cd953daa07d095dc7e893954b2115ee8e0)
+by CK Tan under the MIT license. The build installs the upstream license
+at `licenses/tomlc17.txt`.
+
 ## Product implementation
 
 Termole uses the libghostty-vt static library for terminal emulation. The
@@ -7,6 +11,18 @@ Windows build uses MinGW-w64 and links Windows system libraries. The pinned
 Windows artifact, checksum and license are listed in the
 [dependency source record](https://github.com/Coh1e/termole/blob/main/third_party/libghostty-vt/SOURCE.txt). The optional
 QuickJS engine and the SDL3/FreeType window dependencies are listed below.
+
+## Microsoft Windows Console ConPTY (MIT)
+
+The Zig build uses the x64 files from Microsoft's
+[Microsoft.Windows.Console.ConPTY 1.25.261109001](https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/1.25.261109001/microsoft.windows.console.conpty.1.25.261109001.nupkg).
+The SHA-256 of the original package is
+`3D77F535DF848E44225C2A8912AC844FECB23F3057732B639F3034B587496F09`.
+The unmodified import library `conpty.lib`, `conpty.dll` and
+`OpenConsole.exe` are in `third_party/conpty/1.25.261109001/`.
+The build installs the DLL and console host alongside the executable and
+the [upstream license](https://github.com/microsoft/terminal/blob/v1.25.3131.0/LICENSE)
+at `licenses/conpty.txt`.
 
 ## Microsoft Terminal EchoCon (MIT)
 
@@ -62,7 +78,7 @@ including Unicode data notices where applicable.
 - Version: 1.0.1
 - Artifact: `ghostty-vt-1.0.1-x86_64-windows-gnu.zip` (static library)
 - SHA-256: `8e2eb9e1822e85d786b456c8beb86f49d09c318c91f0c2913f91e7ffa12cda29`
-- License: MPL-2.0; the unmodified license text is vendored at
+- License: MIT; the unmodified license text is vendored at
   `third_party/libghostty-vt/LICENSE`.
 - Source: <https://release.files.ghostty.org/libghostty-vt/1.0.1/>
 - Usage: linked statically into the product; no upstream files are modified.
@@ -72,7 +88,18 @@ including Unicode data notices where applicable.
 - Version: 2026-06-04, MIT.
 - Source archive: [QuickJS upstream](https://bellard.org/quickjs/quickjs-2026-06-04.tar.xz).
 - SHA-256: `b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a`.
-- Linked into the static SDK only when `TERMOLE_WITH_QUICKJS=ON`. The original
+- The Zig executable links QuickJS and creates a runtime only for explicit
+  scripts. The build adjusts the M4 opcode macro in the extracted quickjs.c
+  to shift its high byte as an unsigned integer before converting back to int.
+  It derives a private variant of JS_ExecutePendingJob that selects jobs by
+  context and can release a cancelled job without invoking its callback.
+  The build also checks static and dynamic module specifiers for embedded
+  NUL bytes before passing them to QuickJS's C string loader interface.
+  It adjusts JS_GetTypedArrayBuffer to return the current byte length
+  for length-tracking views over resizable ArrayBuffers.
+  It also builds the archive's libregexp.c with separate symbol
+  names and Zig memory and timeout hooks for terminal hints.
+  The legacy SDK uses `TERMOLE_WITH_QUICKJS=ON`. The original
   archive and license are in `third_party/quickjs/2026-06-04/`.
 
 ## Not bundled

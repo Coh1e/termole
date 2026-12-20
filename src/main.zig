@@ -1,0 +1,248 @@
+const std = @import("std");
+const win = std.os.windows;
+const H = win.HANDLE;
+const window = @import("window.zig");
+const server = @import("server.zig");
+const log = @import("log.zig");
+const Config = @import("config.zig");
+test {
+    _ = window;
+    _ = Config;
+    _ = @import("script.zig");
+}
+
+extern "kernel32" fn GetCurrentProcess() H;
+extern "kernel32" fn OpenProcess(u32, i32, u32) ?H;
+extern "kernel32" fn GetProcessTimes(H, *u64, *u64, *u64, *u64) i32;
+extern "kernel32" fn CloseHandle(H) i32;
+extern "kernel32" fn ExitProcess(u32) noreturn;
+
+fn created(process: H) !u64 {
+    var times: [4]u64 = undefined;
+    if (GetProcessTimes(process, &times[0], &times[1], &times[2], &times[3]) == 0)
+        return error.ProcessTimeUnavailable;
+    return times[0];
+}
+
+fn openCaller() !H {
+    var info: win.PROCESS.BASIC_INFORMATION = undefined;
+    const self = GetCurrentProcess();
+    if (win.ntdll.NtQueryInformationProcess(self, .BasicInformation, &info, @sizeOf(@TypeOf(info)), null) != .SUCCESS)
+        return error.CallerUnavailable;
+    const pid = std.math.cast(u32, info.InheritedFromUniqueProcessId) orelse return error.CallerUnavailable;
+    const caller = OpenProcess(0x101000, 0, pid) orelse return error.CallerUnavailable;
+    errdefer _ = CloseHandle(caller);
+    // A recycled PID must not extend the lifetime of this task.
+    if (try created(caller) > try created(self)) return error.CallerExited;
+    return caller;
+}
+
+const usage = "termole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H] [[-- | -e] PROGRAM [ARG ...]]\ntermole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] applet [--stderr] -- PROGRAM [ARG ...]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (Terminal only)    -e PROGRAM [ARG ...]\n";
+
+// Save the UTF-16 offset before decoding each possible option. A positional
+// command must include the executable's original quotes in CreateProcessW.
+fn nextOption(args: *std.process.Args.Iterator.Windows, start: *usize) ?[:0]const u8 {
+    start.* = args.index;
+    return args.next();
+}
+
+fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) anyerror!u32 {
+    var args = try std.process.Args.Iterator.Windows.init(a, line);
+    defer args.deinit();
+    _ = args.next();
+    var source = Config.Source{ .io = io, .path = null };
+    var overrides: std.ArrayList([]const u8) = .empty;
+    defer overrides.deinit(a);
+    var dedicated: std.ArrayList([]const u8) = .empty;
+    defer dedicated.deinit(a);
+    var check_config = false;
+    var option_start: usize = undefined;
+    var first = nextOption(&args, &option_start);
+    var pid_target: ?u32 = null;
+    var serve = false;
+    var no_syslog = false;
+    var print_pid: ?[]const u8 = null;
+    while (first) |flag| {
+        if (try log.option(flag, &args)) {
+            first = nextOption(&args, &option_start);
+            continue;
+        } else if (std.mem.eql(u8, flag, "-S") or std.mem.eql(u8, flag, "--log-no-syslog")) {
+            no_syslog = true;
+        } else if (std.mem.eql(u8, flag, "--server") or std.mem.eql(u8, flag, "-s")) {
+            if (serve) return error.Usage;
+            serve = true;
+        } else if (std.mem.eql(u8, flag, "-p") or std.mem.eql(u8, flag, "--print-pid") or std.mem.startsWith(u8, flag, "--print-pid=")) {
+            if (print_pid != null) return error.Usage;
+            const target = if (std.mem.startsWith(u8, flag, "--print-pid=")) flag["--print-pid=".len..] else args.next() orelse return error.Usage;
+            if (target.len == 0) return error.Usage;
+            print_pid = target;
+        } else break;
+        first = nextOption(&args, &option_start);
+    }
+    if (serve or print_pid != null or no_syslog) {
+        if (!serve or peer != null or first != null) return error.Usage;
+        try window.register();
+        return server.serve(io, print_pid, run);
+    }
+    if (std.mem.eql(u8, first orelse "", "--client")) {
+        const pid = std.fmt.parseInt(u32, args.next() orelse return error.Usage, 10) catch return error.Usage;
+        if (pid == 0) return error.Usage;
+        if (peer == null) pid_target = pid;
+        first = nextOption(&args, &option_start);
+    } else if (peer != null) return error.Usage;
+    options: while (first) |flag| {
+        if (try log.option(flag, &args)) {
+            first = nextOption(&args, &option_start);
+            continue;
+        }
+        inline for (.{ .{ "-f", "font" }, .{ "-t", "term" }, .{ "-T", "title" }, .{ "-a", "app-id" }, .{ "-a", "class" } }) |opt| {
+            const long = "--" ++ opt[1];
+            const value = if (std.mem.eql(u8, flag, opt[0]) or std.mem.eql(u8, flag, long))
+                args.next() orelse return error.Usage
+            else if (std.mem.startsWith(u8, flag, long ++ "="))
+                flag[long.len + 1 ..]
+            else
+                null;
+            if (value) |v| {
+                const key = if (comptime std.mem.eql(u8, opt[1], "class")) "app-id" else opt[1];
+                try dedicated.append(a, try std.fmt.allocPrint(a, key ++ "={s}", .{v}));
+                first = nextOption(&args, &option_start);
+                continue :options;
+            }
+        }
+        if (std.mem.eql(u8, flag, "-C") or std.mem.eql(u8, flag, "--check-config")) {
+            if (check_config or pid_target != null or peer != null) return error.Usage;
+            check_config = true;
+        } else if (std.mem.eql(u8, flag, "-L") or std.mem.eql(u8, flag, "--login-shell")) {
+            try dedicated.append(a, "login-shell=true");
+        } else if (std.mem.eql(u8, flag, "-H") or std.mem.eql(u8, flag, "--hold")) {
+            source.hold = true;
+        } else if (std.mem.eql(u8, flag, "-o") or std.mem.eql(u8, flag, "--override")) {
+            try overrides.append(a, args.next() orelse return error.Usage);
+        } else if (std.mem.startsWith(u8, flag, "--override=")) {
+            try overrides.append(a, flag["--override=".len..]);
+        } else if ((std.mem.eql(u8, flag, "--config") or std.mem.eql(u8, flag, "-c")) and source.path == null) {
+            source.path = args.next() orelse return error.Usage;
+        } else if (std.mem.startsWith(u8, flag, "--config=") and source.path == null) {
+            source.path = flag["--config=".len..];
+        } else if (std.mem.eql(u8, flag, "--script") and source.js_path == null) {
+            source.js_path = args.next() orelse return error.Usage;
+        } else if ((std.mem.eql(u8, flag, "--working-directory") or std.mem.eql(u8, flag, "-D")) and source.working_directory == null) {
+            source.working_directory = args.next() orelse return error.Usage;
+        } else if (std.mem.startsWith(u8, flag, "--working-directory=") and source.working_directory == null) {
+            source.working_directory = flag["--working-directory=".len..];
+        } else if (std.mem.eql(u8, flag, "-m") or std.mem.eql(u8, flag, "--maximized")) {
+            source.initial_mode = .maximized;
+        } else if (std.mem.eql(u8, flag, "-F") or std.mem.eql(u8, flag, "--fullscreen")) {
+            source.initial_mode = .fullscreen;
+        } else if (source.initial_size == null and (std.mem.eql(u8, flag, "-W") or std.mem.eql(u8, flag, "--window-size-chars") or
+            std.mem.eql(u8, flag, "-w") or std.mem.eql(u8, flag, "--window-size-pixels")))
+        {
+            const pixels = std.mem.eql(u8, flag, "-w") or std.mem.eql(u8, flag, "--window-size-pixels");
+            source.initial_size = Config.WindowSize.fromString(args.next() orelse return error.Usage, pixels) catch return error.Usage;
+        } else if (source.initial_size == null and (std.mem.startsWith(u8, flag, "--window-size-chars=") or std.mem.startsWith(u8, flag, "--window-size-pixels="))) {
+            const sep = std.mem.indexOfScalar(u8, flag, '=').?;
+            source.initial_size = Config.WindowSize.fromString(flag[sep + 1 ..], std.mem.startsWith(u8, flag, "--window-size-pixels=")) catch return error.Usage;
+        } else break;
+        first = nextOption(&args, &option_start);
+    }
+    try overrides.appendSlice(a, dedicated.items);
+    source.overrides = overrides.items;
+    if (check_config) {
+        if (first != null) return error.Usage;
+        var runtime = Config.Runtime{};
+        defer runtime.deinit();
+        const cfg = source.load(a, &runtime) catch |err| {
+            log.write(.err, @import("script.zig").diagnostic(err));
+            return 230;
+        };
+        defer cfg.context.deinit();
+        log.write(.info, "configuration valid");
+        return 0;
+    }
+    if (peer) |p| {
+        source.client_directory = p.cwd;
+        if (source.path) |path| source.path = try std.fs.path.resolveAlloc(a, &.{ p.cwd, path });
+        if (source.js_path) |path| source.js_path = try std.fs.path.resolveAlloc(a, &.{ p.cwd, path });
+    }
+    const mode = first orelse "";
+    if (std.mem.eql(u8, mode, "-v") or std.mem.eql(u8, mode, "--version")) {
+        if (peer != null) return error.Usage;
+        try std.Io.File.stdout().writeStreamingAll(io, "termole " ++ @import("metadata").version ++ "\n");
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "--help") or std.mem.eql(u8, mode, "-h")) {
+        if (peer != null) return error.Usage;
+        try std.Io.File.stdout().writeStreamingAll(io, "termole --server [--print-pid FILE|1|2]\n-s, --server    -p, --print-pid FILE|1|2\ntermole --client PID [OPTIONS...]\n" ++ usage ++
+            "--class ID (alias for --app-id)    -D, --working-directory DIR\n" ++
+            "-W, --window-size-chars COLSxROWS    -w, --window-size-pixels WIDTHxHEIGHT\n" ++
+            "-m, --maximized    -F, --fullscreen    -L, --login-shell\n" ++
+            "-d, --log-level info|warning|error|none    -l, --log-colorize[=never|always|auto]\n" ++
+            "-S, --log-no-syslog (Server only)    -h, --help    -v, --version\n");
+        return 0;
+    }
+    if (std.mem.eql(u8, mode, "reload")) {
+        if (peer != null or pid_target != null or source.hold) return error.Usage;
+        if (source.overrides.len != 0 or source.path != null or source.js_path != null or source.initial_size != null or source.initial_mode != null or source.working_directory != null)
+            return error.Usage;
+        const digits = args.next() orelse return error.Usage;
+        for (digits) |digit| if (!std.ascii.isDigit(digit)) return error.Usage;
+        const pid = std.fmt.parseInt(u32, digits, 10) catch return error.Usage;
+        if (pid == 0 or args.next() != null) return error.Usage;
+        try window.reloadProcess(pid);
+        return 0;
+    }
+    const applet = std.mem.eql(u8, mode, "applet");
+    if (applet and source.hold) return error.Usage;
+    var option = if (applet) (args.next() orelse return error.Usage) else mode;
+    const redirect = applet and std.mem.eql(u8, option, "--stderr");
+    if (redirect) option = args.next() orelse return error.Usage;
+    const separator = std.mem.eql(u8, option, "--") or (!applet and std.mem.eql(u8, option, "-e"));
+    if (first != null and !separator and (applet or option.len == 0 or option[0] == '-')) return error.Usage;
+    // Preserve the child's original Windows quoting, including empty arguments.
+    const start = if (separator) args.index else option_start;
+    const tail = std.mem.trimStart(u16, args.cmd_line[start..], &.{ ' ', '\t' });
+    if (separator and (args.next() orelse return error.Usage).len == 0) return error.Usage;
+    const command = if (first != null) try std.unicode.wtf16LeToWtf8Alloc(a, tail) else null;
+    if (peer == null and pid_target == null) try window.register();
+    if (!applet) {
+        if (pid_target) |pid| return server.request(io, pid, line, null, null);
+        return window.run(source, command, null, null, peer);
+    }
+    const caller = if (peer) |p| try p.duplicate(0) else try openCaller();
+    defer _ = CloseHandle(caller);
+    if (peer) |p| {
+        const input = try p.duplicate(1);
+        defer _ = CloseHandle(input);
+        const output = try p.duplicate(2);
+        defer _ = CloseHandle(output);
+        const diag = if (redirect) try p.duplicate(3) else null;
+        defer if (diag) |h| {
+            _ = CloseHandle(h);
+        };
+        return window.run(source, command, caller, .{ .stdin = input, .stdout = output, .stderr = diag }, peer);
+    }
+    const streams = @import("session").AppletStreams{
+        .stdin = std.Io.File.stdin().handle,
+        .stdout = std.Io.File.stdout().handle,
+        .stderr = if (redirect) std.Io.File.stderr().handle else null,
+    };
+    if (pid_target) |pid| return server.request(io, pid, line, caller, streams);
+    return window.run(source, command, caller, streams, null);
+}
+
+pub fn main(init: std.process.Init) void {
+    log.init();
+    const code = run(init.io, init.arena.allocator(), init.minimal.args.vector, null) catch |err| {
+        if (err == error.Usage) {
+            log.finish();
+            std.debug.print(usage, .{});
+            ExitProcess(2);
+        }
+        log.write(.err, @import("script.zig").diagnostic(err));
+        log.finish();
+        ExitProcess(1);
+    };
+    log.finish();
+    ExitProcess(code);
+}
