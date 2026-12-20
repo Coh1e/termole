@@ -261,7 +261,7 @@ Shift+Page Up 和 Shift+Page Down 按页浏览历史。输入文字会回到底�
 
 ### 加载和重载 TOML 配置
 
-当前开发版通过 `-c FILE`、`--config FILE` 或 `--config=FILE` 显式指定文件。将以下内容保存为 UTF-8 编码的 `termole.toml`。
+Zig 版通过 `-c FILE`、`--config FILE` 或 `--config=FILE` 显式指定文件。将以下内容保存为 UTF-8 编码的 `termole.toml`。
 
 ~~~toml
 [main]
@@ -407,7 +407,7 @@ Sixel 默认从当前光标绘制，跨越滚动区底部时向上滚动。绘�
 
 保存修改后按 Ctrl+Shift+F5，或从窗口系统菜单选择 Reload config。字体、调色板、默认颜色、选区颜色、滚轮倍率和快捷键随重载更新，当前 Shell 和会话继续运行。配置解析或校验失败时保留原设置，诊断写入标准错误。
 
-开发版也支持从另一个终端执行 `termole reload PID`。请将 `PID` 换成目标独立窗口的 `termole.exe` 进程号，可在任务管理器的“详细信息”中查看。目标窗口会重新读取启动时指定的配置和脚本。成功返回 0，找不到目标、未指定配置源或加载失败返回 1，参数错误返回 2。等待超过 5 秒时调用方无法确认结果，目标窗口仍可能完成重载。
+Zig 版也支持从另一个终端执行 `termole reload PID`。请将 `PID` 换成目标独立窗口的 `termole.exe` 进程号，可在任务管理器的“详细信息”中查看。目标窗口会重新读取启动时指定的配置和脚本。成功返回 0，找不到目标、未指定配置源或加载失败返回 1，参数错误返回 2。等待超过 5 秒时调用方无法确认结果，目标窗口仍可能完成重载。
 
 普通终端默认打开 80 列、24 行的窗口，Applet 默认使用 80 列、16 行。两者都可通过配置、脚本或 `-W`、`-w` 指定初始尺寸。`[main]` 中的 `initial-window-size-chars` 指定列数和行数，也可换成 `initial-window-size-pixels = "960x540"` 指定客户区宽高，两项不能同时使用。像素尺寸以 96 DPI 为基准，随显示器缩放，包含内边距，不含系统边框和标题栏。重载不会调整现有窗口的初始尺寸。
 
@@ -736,11 +736,11 @@ termole.set("scrollback.multiplier", 2 + 1);
 .\zig-out\bin\termole.exe --config .\termole.toml --script .\init.js
 ~~~
 
-混用时先读取 TOML，再执行脚本，命令行指定的程序优先。开发版的 `termole.set` 使用与 TOML 相同的配置项和校验规则。
+混用时先读取 TOML，再执行脚本，命令行指定的程序优先。Zig 版的 `termole.set` 使用与 TOML 相同的配置项和校验规则。
 
 脚本按 ES 模块执行。可用 `import "./theme.js";` 加载同目录下的本地模块。`./` 和 `../` 相对于写出导入语句的文件解析。Termole 不会自动执行工作目录中的 `init.js`。在 Windows 不区分大小写的目录中，同一脚本环境内通过不同大小写导入同一路径时，模块只执行一次。请只加载可信的脚本及其依赖。手动重载会重新读取依赖，文件缺失、语法错误或执行失败时保留原配置。每个脚本文件限 1 MiB，初始化和单次定时器回调各有约两秒的执行时限。
 
-开发版为入口脚本和每个本地模块分别提供 `import.meta`。其中 `filename` 是当前文件的 Windows 绝对路径，`dirname` 是所在目录，`url` 是按 UTF-8 百分号编码的文件 URL。只有入口脚本的 `main` 为 `true`。例如，插件可用以下方式读取与自己放在一起的文件。
+Zig 版为入口脚本和每个本地模块分别提供 `import.meta`。其中 `filename` 是当前文件的 Windows 绝对路径，`dirname` 是所在目录，`url` 是按 UTF-8 百分号编码的文件 URL。只有入口脚本的 `main` 为 `true`。例如，插件可用以下方式读取与自己放在一起的文件。
 
 ~~~js
 const theme = termole.readTextFile(import.meta.dirname + "/配色.txt");
@@ -787,7 +787,7 @@ termole.on("resize", showSize);
 
 在定时器或事件回调中调用 `termole.reload()` 可请求重载。为避免直接递归，初始化和 `reload` 事件回调中不能直接调用此方法。一次回调内的多个请求合并为一次，回调及其当前微任务成功完成后才执行。重载请求优先于同一回调中的临时配置变更。不要在每次启动时无条件安排重载定时器，否则新环境也会重复安排重载。
 
-开发版可用 `termole.bind(组合键, 回调)` 注册当前窗口的快捷键。返回的编号可传给 `termole.off(id)` 注销，同时取消尚未执行的按键回调。下面的示例在第一次按 F8 时把选区文本显示在标题栏中，然后注销快捷键。
+Zig 版可用 `termole.bind(组合键, 回调)` 注册当前窗口的快捷键。返回的编号可传给 `termole.off(id)` 注销，同时取消尚未执行的按键回调。下面的示例在第一次按 F8 时把选区文本显示在标题栏中，然后注销快捷键。
 
 ~~~js
 const id = termole.bind("F8", () => {
@@ -799,7 +799,7 @@ const id = termole.bind("F8", () => {
 
 组合键沿用 `[key-bindings]` 的写法，每次注册一个。初始化时如需替换内置动作，可在同一脚本中用 `termole.set("key-bindings.clipboard-copy", "none")` 等设置先解除原绑定。最终配置存在冲突时加载失败。Alt+F4、Alt+Tab 和 Alt+Escape 保留给系统。重载成功会清除旧脚本注册的快捷键。
 
-开发版脚本可用 `termole.registerCommand(name, callback)` 注册命名命令，再通过 `termole.executeCommand(name, ...args)` 从快捷键、事件或其他模块调用。下例让 F8 和 F9 共用一个命令。
+Zig 版脚本可用 `termole.registerCommand(name, callback)` 注册命名命令，再通过 `termole.executeCommand(name, ...args)` 从快捷键、事件或其他模块调用。下例让 F8 和 F9 共用一个命令。
 
 ~~~js
 const commandId = termole.registerCommand("history.speed", value => {
@@ -896,7 +896,7 @@ OSC 99 的 `f` 和 `t` 分别指定应用名和分类，值为 Base64 编码的 
 
 ### 从脚本访问文件和环境变量
 
-开发版支持在初始化和回调中直接访问小文件。相对路径以 `--script` 指定的入口文件所在目录为准，导入模块中的调用也使用这个目录。也可传入包含盘符的绝对路径。
+Zig 版支持在初始化和回调中直接访问小文件。相对路径以 `--script` 指定的入口文件所在目录为准，导入模块中的调用也使用这个目录。也可传入包含盘符的绝对路径。
 
 ~~~js
 const settings = JSON.parse(termole.readTextFile("./theme.json"));
@@ -918,7 +918,7 @@ termole.bind("F9", () => {
 
 ### 从脚本异步读取 HTTP 响应
 
-开发版的 `termole.httpGet(url, callback)` 在事件、快捷键或定时器回调中发起 HTTP 或 HTTPS GET 请求，返回任务编号。下面的示例查询本机服务。
+Zig 版的 `termole.httpGet(url, callback)` 在事件、快捷键或定时器回调中发起 HTTP 或 HTTPS GET 请求，返回任务编号。下面的示例查询本机服务。
 
 ```js
 termole.on("ready", () => {
@@ -979,7 +979,7 @@ termole.bind("F10", () => {
 
 ### 从脚本打开 Applet
 
-在会话回调中调用开发版接口 `termole.openApplet(command, callback)`，可在独立的交互窗口中运行 Windows 命令行。它通过当前程序的 `applet` 入口启动，采用当前配置的工作目录。Server 模式下，新窗口由同一 Server 托管。返回值是脚本任务编号，与 `termole.sessions()` 的会话编号分开使用。
+在会话回调中调用Zig 版接口 `termole.openApplet(command, callback)`，可在独立的交互窗口中运行 Windows 命令行。它通过当前程序的 `applet` 入口启动，采用当前配置的工作目录。Server 模式下，新窗口由同一 Server 托管。返回值是脚本任务编号，与 `termole.sessions()` 的会话编号分开使用。
 
 下例先等子程序写出一个字节，再发送三个原始字节并结束输入。子程序读到 EOF 后回显输入，返回 37。
 
@@ -1050,7 +1050,7 @@ termole.on("reload", () => {
 
 ### 试用 Zig 版 Applet 数据通道
 
-以下开发版命令将输入交给外部 PowerShell 进程。输出应为 `hello`，随后显示退出码 `37`。
+以下Zig 版命令将输入交给外部 PowerShell 进程。输出应为 `hello`，随后显示退出码 `37`。
 
 ~~~powershell
 "hello" | .\zig-out\bin\termole.exe applet --stderr -- powershell.exe -NoProfile -NonInteractive -Command '[Console]::Write([Console]::ReadLine()); exit 37'
@@ -1107,7 +1107,7 @@ termole.on("ready", () => {
 
 在事件、定时器或快捷键回调里调用 `termole.sessions()`，可以列出同一进程中的活动会话，包括未加载脚本的窗口。每条记录包含数字编号 `id`、是否为当前窗口 `current` 和是否为 Applet `applet`。编号在进程内不重复，关闭后失效。独立运行时只能看到当前会话。
 
-开发版接口 `termole.sessionInfo()` 返回当前会话的状态快照，传入编号可查询同进程的其他会话。无效或已关闭的编号会抛出异常。快照包含 `id`、网格尺寸 `cols` 和 `rows`、是否处于备用屏幕 `alternateScreen`、终端可见性 `visible`，以及程序报告的标题 `title` 和 OSC 7 目录 `directoryUri`。后两项缺失时为 `null`。标题可能与窗口实际显示的标题不同。目录保留原始 URI，可能指向远程主机。两项均来自终端输出，请勿直接拼入命令行。
+Zig 版接口 `termole.sessionInfo()` 返回当前会话的状态快照，传入编号可查询同进程的其他会话。无效或已关闭的编号会抛出异常。快照包含 `id`、网格尺寸 `cols` 和 `rows`、是否处于备用屏幕 `alternateScreen`、终端可见性 `visible`，以及程序报告的标题 `title` 和 OSC 7 目录 `directoryUri`。后两项缺失时为 `null`。标题可能与窗口实际显示的标题不同。目录保留原始 URI，可能指向远程主机。两项均来自终端输出，请勿直接拼入命令行。
 
 下面的示例按 F8 读取其他终端的可见文本，并将含有 `Build failed` 的会话编号显示在当前窗口标题中。
 
@@ -1125,7 +1125,7 @@ termole.bind("F8", () => {
 
 可给 `termole.text(source, id)`、`termole.send(data, id)` 和 `termole.select(x1, y1, x2, y2, id)` 指定目标。用 `termole.select(id)` 清除目标选区，`termole.closeSession(id)` 请求关闭窗口并结束任务。向其他窗口发送输入或修改选区时，操作由目标窗口异步处理，立即读取可能仍得到旧内容。目标窗口开始关闭后，尚未执行的排队命令会被丢弃。向正在关闭的窗口提交新命令、使用无效编号或队列已满时会抛出异常。每个窗口最多排队 256 个请求，待发送输入和新窗口命令行合计最多 1 MiB。
 
-在快捷键、事件或定时器回调里调用开发版 `termole.openTerminal(command, id)`，可从指定会话打开一个新终端。省略 `id` 时以当前窗口为来源。省略命令或传入 `null` 时使用新窗口配置中的 Shell，也可以传入完整的 Windows 命令行。
+在快捷键、事件或定时器回调里调用Zig 版 `termole.openTerminal(command, id)`，可从指定会话打开一个新终端。省略 `id` 时以当前窗口为来源。省略命令或传入 `null` 时使用新窗口配置中的 Shell，也可以传入完整的 Windows 命令行。
 
 ~~~js
 termole.bind("F7", () => termole.openTerminal());
@@ -1134,7 +1134,7 @@ termole.bind("F8", () => termole.openTerminal("powershell.exe -NoProfile"));
 
 新窗口沿用 `spawn-terminal` 的工作目录选择规则，优先使用 OSC 7 报告且可访问的本地目录。它会重新加载来源窗口的配置文件、入口脚本和 CLI 覆盖项。避免在 `ready` 回调中无条件开窗，否则新窗口也会触发相同操作。独立模式会启动新进程，托管模式会连接同一个 Server。调用返回仅表示请求已入队，托管窗口启动后可用 `termole.sessions()` 查询。
 
-开发版的 `termole.setWindowMode(mode, id)` 向指定会话的窗口发送异步请求，省略 `id` 时操作当前窗口。可选模式为 `"windowed"`（普通窗口）、`"maximized"`、`"minimized"` 和 `"fullscreen"`。重复指定同一模式不会反向切换。调用返回表示请求已入队，窗口尺寸可能稍后才更新。
+Zig 版的 `termole.setWindowMode(mode, id)` 向指定会话的窗口发送异步请求，省略 `id` 时操作当前窗口。可选模式为 `"windowed"`（普通窗口）、`"maximized"`、`"minimized"` 和 `"fullscreen"`。重复指定同一模式不会反向切换。调用返回表示请求已入队，窗口尺寸可能稍后才更新。
 
 ~~~js
 termole.bind("F8", () => termole.setWindowMode("fullscreen"));
