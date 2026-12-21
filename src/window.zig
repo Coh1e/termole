@@ -556,6 +556,9 @@ const Placement = struct {
     dy: f32 = 0,
     underline: f32 = 0,
     underline_height: f32 = 1,
+    // Cursor geometry uses the font before text-specific thickness and clipping.
+    underline_origin: f32 = 0,
+    font_underline_height: f32 = 1,
     strike: f32 = 0,
     strike_height: f32 = 1,
 };
@@ -577,6 +580,29 @@ const FontFamily = struct {
     bitmap_last: u16 = 65535,
     face: [*c]c.IDWriteFontFace = null,
     format: [*c]c.IDWriteTextFormat = null,
+    typography: [*c]c.IDWriteTypography = null,
+
+    fn textLayout(self: *const FontFamily, factory: [*c]c.IDWriteFactory, text: []const u16, width: f32, height: f32) ![*c]c.IDWriteTextLayout {
+        var layout: [*c]c.IDWriteTextLayout = null;
+        const n: u32 = @intCast(text.len);
+        if (factory.*.lpVtbl.*.CreateTextLayout.?(factory, text.ptr, n, self.format, width, height, &layout) < 0) return error.TextLayout;
+        errdefer release(layout);
+        if (self.typography != null and layout.*.lpVtbl.*.SetTypography.?(layout, self.typography, .{ .length = n }) < 0)
+            return error.FontFeatures;
+        return layout;
+    }
+
+    fn drawText(self: *const FontFamily, factory: [*c]c.IDWriteFactory, rt: [*c]c.ID2D1RenderTarget, brush: [*c]c.ID2D1Brush, text: []const u16, rect: c.D2D1_RECT_F, flags: c.D2D1_DRAW_TEXT_OPTIONS) void {
+        const api = rt.*.lpVtbl.*;
+        if (self.typography != null) {
+            if (self.textLayout(factory, text, rect.right - rect.left, rect.bottom - rect.top)) |layout| {
+                defer release(layout);
+                api.DrawTextLayout.?(rt, .{ .x = rect.left, .y = rect.top }, layout, brush, flags);
+                return;
+            } else |_| {}
+        }
+        api.DrawTextA.?(rt, text.ptr, @intCast(text.len), self.format, &rect, brush, flags, 0);
+    }
 
     fn draw(self: *const FontFamily, r: *Renderer, text: []const u16, rect: c.D2D1_RECT_F, options: c.D2D1_DRAW_TEXT_OPTIONS) void {
         const rt = r.target;
@@ -585,7 +611,7 @@ const FontFamily = struct {
         if (old != null) api.SetTextAntialiasMode.?(rt, c.D2D1_TEXT_ANTIALIAS_MODE_ALIASED);
         defer if (old) |mode| api.SetTextAntialiasMode.?(rt, mode);
         const flags = if (presentation(text) == false) options else options | c.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-        api.DrawTextA.?(rt, text.ptr, @intCast(text.len), self.format, &rect, @ptrCast(r.brush), flags, 0);
+        self.drawText(r.text_factory, rt, @ptrCast(r.brush), text, rect, flags);
     }
 
     fn bitmapSize(self: *FontFamily, requested: f32) u16 {
@@ -685,6 +711,7 @@ const FontFamily = struct {
     }
 
     fn deinit(self: *FontFamily) void {
+        release(self.typography);
         release(self.format);
         release(self.face);
     }
@@ -738,7 +765,8 @@ const FontFamily = struct {
         m.width = @intFromFloat(width);
         m.height = @intFromFloat(height);
         const baseline = std.math.clamp(@round(ascent + (height - ascent - descent) / 2), 0, height);
-        const u = if (layout.underline) |v| v.resolve(m.font_dpi, height) else std.math.clamp(@round(unit * @as(f32, @floatFromInt(fm.underlineThickness))), 1, height);
+        const font_line = std.math.clamp(@round(unit * @as(f32, @floatFromInt(fm.underlineThickness))), 1, height);
+        const u = if (layout.underline) |v| v.resolve(m.font_dpi, height) else font_line;
         const s = if (layout.strike) |v| v.resolve(m.font_dpi, height) else std.math.clamp(@round(unit * @as(f32, @floatFromInt(fm.strikethroughThickness))), 1, height);
         const offset = if (layout.underline_offset) |v| v.physical(m.font_dpi) else -unit * @as(f32, @floatFromInt(fm.underlinePosition));
         return .{
@@ -747,6 +775,8 @@ const FontFamily = struct {
             .dy = @round(layout.y.physical(m.font_dpi)),
             .underline = std.math.clamp(baseline + @round(offset), 0, height - u),
             .underline_height = u,
+            .underline_origin = baseline + @round(offset),
+            .font_underline_height = font_line,
             .strike = std.math.clamp(baseline - @round(unit * @as(f32, @floatFromInt(fm.strikethroughPosition))), 0, height - s),
             .strike_height = s,
         };
@@ -1425,7 +1455,8 @@ const GammaInk = struct {
         }
     };
 
-    fn glyph(self: *GammaInk, r: *Renderer, text: []const u16, format: [*c]c.IDWriteTextFormat, fg: grid.Rgb, bg: grid.Rgb, backdrop: Backdrop) ![*c]c.ID2D1Bitmap {
+    fn glyph(self: *GammaInk, r: *Renderer, text: []const u16, family: *const FontFamily, fg: grid.Rgb, bg: grid.Rgb, backdrop: Backdrop) ![*c]c.ID2D1Bitmap {
+        const format = family.format;
         const w = self.width / 3;
         const over_image = !r.linearOutput() and backdrop.intersects(w, self.height);
         // Bound the cached bitmap payload to 16 MiB even at extreme zoom.
@@ -1435,7 +1466,7 @@ const GammaInk = struct {
             if (!over_image and !e.over_image and e.alpha == backdrop.alpha and e.format == format and std.meta.eql(fg, e.fg) and std.meta.eql(bg, e.bg) and std.mem.eql(u16, e.text, text)) return e.bitmap;
         }
         const p = r.placement;
-        const bmp = try self.raster(r, text, format, fg, bg, if (over_image) backdrop else if (backdrop.alpha < 1) Backdrop{ .alpha = backdrop.alpha } else null, .{
+        const bmp = try self.raster(r, text, family, fg, bg, if (over_image) backdrop else if (backdrop.alpha < 1) Backdrop{ .alpha = backdrop.alpha } else null, .{
             .left = p.dx,
             .top = p.dy,
             .right = p.dx + 2 * @as(f32, @floatFromInt(r.metrics.width)),
@@ -1446,12 +1477,12 @@ const GammaInk = struct {
         return bmp;
     }
 
-    fn raster(self: *GammaInk, r: *Renderer, text: []const u16, format: [*c]c.IDWriteTextFormat, fg: grid.Rgb, bg: grid.Rgb, backdrop: ?Backdrop, rect: c.D2D1_RECT_F, options: c.D2D1_DRAW_TEXT_OPTIONS) ![*c]c.ID2D1Bitmap {
+    fn raster(self: *GammaInk, r: *Renderer, text: []const u16, family: *const FontFamily, fg: grid.Rgb, bg: grid.Rgb, backdrop: ?Backdrop, rect: c.D2D1_RECT_F, options: c.D2D1_DRAW_TEXT_OPTIONS) ![*c]c.ID2D1Bitmap {
         const rt = self.target;
         const api = rt.*.lpVtbl.*;
         api.BeginDraw.?(rt);
         api.Clear.?(rt, &.{ .r = 0, .g = 0, .b = 0, .a = 1 });
-        api.DrawTextA.?(rt, text.ptr, @intCast(text.len), format, &rect, @ptrCast(self.brush), options, 0);
+        family.drawText(r.text_factory, @ptrCast(rt), @ptrCast(self.brush), text, rect, options);
         if (api.EndDraw.?(rt, null, null) < 0 or c.GdiFlush() == 0) return error.MaskDraw;
         for (self.pixels[0 .. self.width * self.height], 0..) |*pixel, index| {
             const a = pixel[0];
@@ -1487,7 +1518,7 @@ const GammaInk = struct {
 
     // Render the entire label in one layout so shaping and caret positions
     // match DirectWrite, even when the search text scrolls past the left edge.
-    fn label(mask: *?GammaInk, r: *Renderer, text: []const u16, format: [*c]c.IDWriteTextFormat, fg: grid.Rgb, bg: grid.Rgb, rect: c.D2D1_RECT_F) !void {
+    fn label(mask: *?GammaInk, r: *Renderer, text: []const u16, family: *const FontFamily, fg: grid.Rgb, bg: grid.Rgb, rect: c.D2D1_RECT_F) !void {
         const left = @max(0, @floor(rect.left));
         const top = @max(0, @floor(rect.top));
         const width = @ceil(rect.right) - left;
@@ -1500,7 +1531,7 @@ const GammaInk = struct {
             mask.* = null;
             mask.* = try sized(r, w, h);
         }
-        const bmp = try mask.*.?.raster(r, text, format, fg, bg, null, .{
+        const bmp = try mask.*.?.raster(r, text, family, fg, bg, null, .{
             .left = rect.left - left,
             .top = rect.top - top,
             .right = rect.right - left,
@@ -1930,6 +1961,13 @@ const Renderer = struct {
             return;
         }
         list.count += 1;
+        if (spec.style.feature_count != 0) {
+            if (fonts.*.lpVtbl.*.CreateTypography.?(fonts, &slot.typography) < 0) return error.FontFeatures;
+            for (spec.style.features[0..spec.style.feature_count]) |feature| {
+                if (slot.typography.*.lpVtbl.*.AddFontFeature.?(slot.typography, .{ .nameTag = feature.tag, .parameter = feature.value }) < 0)
+                    return error.FontFeatures;
+            }
+        }
         slot.color_layers = slot.hasColorLayers();
         const m = self.metrics;
         const caption = list == &self.caption_fonts;
@@ -1960,8 +1998,7 @@ const Renderer = struct {
     // advance, including when the renderer compresses the composition.
     fn drawBlinkLayout(self: *Renderer, family: *const FontFamily, text: []const u16, rect: c.D2D1_RECT_F, origin: f32, scale: f32) bool {
         const factory = self.text_factory;
-        var layout: [*c]c.IDWriteTextLayout = null;
-        if (factory.*.lpVtbl.*.CreateTextLayout.?(factory, text.ptr, @intCast(text.len), family.format, rect.right - rect.left, rect.bottom - rect.top, &layout) < 0) return false;
+        const layout = family.textLayout(factory, text, rect.right - rect.left, rect.bottom - rect.top) catch return false;
         defer release(layout);
         const rt = self.target;
         const api = rt.*.lpVtbl.*;
@@ -2146,7 +2183,7 @@ const Renderer = struct {
 
     fn drawLabel(self: *Renderer, mask: ?*?GammaInk, text: []const u16, family: *const FontFamily, fg: grid.Rgb, bg: grid.Rgb, rect: c.D2D1_RECT_F) void {
         if (mask != null and family.useMask(text)) {
-            if (GammaInk.label(mask.?, self, text, family.format, fg, bg, rect)) |_| return else |_| {}
+            if (GammaInk.label(mask.?, self, text, family, fg, bg, rect)) |_| return else |_| {}
         }
         self.tint(fg);
         family.draw(self, text, rect, c.D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -2159,8 +2196,7 @@ const Renderer = struct {
     fn styledWidth(self: *const Renderer, label: []const u16, available: f32, height: f32, style: usize) f32 {
         if (label.len == 0) return 0;
         const factory = self.text_factory;
-        var layout: [*c]c.IDWriteTextLayout = null;
-        if (factory.*.lpVtbl.*.CreateTextLayout.?(factory, label.ptr, @intCast(label.len), self.formatFor(label, style), available, height, &layout) < 0) return available;
+        const layout = self.faceFor(label, style).textLayout(factory, label, available, height) catch return available;
         defer release(layout);
         var metrics: c.DWRITE_TEXT_METRICS = undefined;
         if (layout.*.lpVtbl.*.GetMetrics.?(layout, &metrics) < 0) return available;
@@ -2253,7 +2289,7 @@ const Renderer = struct {
         api.Clear.?(rt, &.{});
         surface.brush.*.lpVtbl.*.SetColor.?(surface.brush, &color(fg));
         const options: c.D2D1_DRAW_TEXT_OPTIONS = if (FontFamily.presentation(text) == false) 0 else c.D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-        api.DrawTextA.?(rt, text.ptr, @intCast(text.len), family.format, &local, @ptrCast(surface.brush), options, 0);
+        family.drawText(self.text_factory, @ptrCast(rt), @ptrCast(surface.brush), text, local, options);
         if (api.EndDraw.?(rt, null, null) < 0 or c.GdiFlush() == 0) return error.MaskDraw;
         const raw = surface.pixels[0 .. sw * sh];
         const pixels = if (scale == 1) raw else try filter.shrink(allocator, raw, sw, w, h, workers);
@@ -2515,7 +2551,7 @@ const Renderer = struct {
                     self.damage.state = null;
                     break :blk false;
                 });
-                const bitmap = if (!filtered and !compress and gamma != null and family.useMask(cell.text)) gamma.?.glyph(self, cell.text, family.format, fg, if (on_cursor) caret[1] else cell.bg, .{
+                const bitmap = if (!filtered and !compress and gamma != null and family.useMask(cell.text)) gamma.?.glyph(self, cell.text, family, fg, if (on_cursor) caret[1] else cell.bg, .{
                     .images = overlay.images,
                     .alpha = if (on_cursor) 1 else cellAlpha(theme, &cell, view.background),
                     .x = cell.x,
@@ -2568,14 +2604,19 @@ const Renderer = struct {
             for (mode.items.items) |item| {
                 if (!std.mem.startsWith(u16, item.label, mode.prefix[0..mode.used])) continue;
                 const suffix = (if (mode.show_uri) item.detail else item.label)[mode.used..];
-                const span = @min(usable, width * @as(f32, @floatFromInt(suffix.len)));
+                const family = self.faceFor(suffix, 1);
+                var span = @min(usable, width * @as(f32, @floatFromInt(suffix.len)));
+                for (suffix) |unit| if (unit >= 128) {
+                    span = @min(usable, @max(span, self.styledWidth(suffix, usable, height, 1)));
+                    break;
+                };
                 if (span <= 0) continue;
                 const x = @min(pad_x + width * @as(f32, @floatFromInt(item.x)), right_edge - span);
                 const y = pad_y + height * @as(f32, @floatFromInt(item.y));
                 const rect = c.D2D1_RECT_F{ .left = x, .top = y, .right = x + span, .bottom = y + height };
                 self.tint(colors[1]);
                 api.FillRectangle.?(rt, &rect, brush);
-                self.drawLabel(labels, suffix, &self.styles[1].faces[0], colors[0], colors[1], rect);
+                self.drawLabel(labels, suffix, family, colors[0], colors[1], rect);
             }
         }
         self.tint(caret[1]);
@@ -2584,11 +2625,14 @@ const Renderer = struct {
             const top = pad_y + height * @as(f32, @floatFromInt(cell.y));
             const bottom = top + height;
             const beam = cfg.beam_thickness.resolve(m.font_dpi, width);
-            const line = if (cfg.underline_thickness) |t| t.resolve(m.font_dpi, height) else @min(height, 2 * m.stroke);
             switch (view.cursor_style) {
                 .block => {},
                 .beam => api.FillRectangle.?(rt, &.{ .left = x, .top = top, .right = x + beam, .bottom = bottom }, brush),
-                .underline => api.FillRectangle.?(rt, &.{ .left = x, .top = bottom - line, .right = x + width, .bottom = bottom }, brush),
+                .underline => {
+                    const line = if (cfg.underline_thickness) |t| t.resolve(m.font_dpi, height) else self.placement.font_underline_height;
+                    const y = top + std.math.clamp(self.placement.underline_origin + line, 0, height - line);
+                    api.FillRectangle.?(rt, &.{ .left = x, .top = y, .right = x + width, .bottom = y + line }, brush);
+                },
                 .hollow => {
                     const stroke = @min(m.stroke, @floor((@min(width, height) - 1) / 2));
                     if (stroke < 1) {
@@ -2709,6 +2753,36 @@ test "offscreen Direct2D large bitmap resampling matches serial premultiplied ou
     }
 }
 
+test "render workers bound simultaneous callbacks and process each row exactly once" {
+    const Counter = std.atomic.Value(u32);
+    const Probe = struct {
+        caller: u32,
+        active: Counter = .init(0),
+        peak: Counter = .init(0),
+        foreign: Counter = .init(0),
+        visits: [128]Counter = @splat(.init(0)),
+
+        pub fn rows(self: *@This(), start: usize, end: usize) void {
+            const n = self.active.fetchAdd(1, .monotonic) + 1;
+            defer _ = self.active.fetchSub(1, .monotonic);
+            _ = self.peak.fetchMax(n, .monotonic);
+            if (self.caller != c.GetCurrentThreadId()) _ = self.foreign.fetchAdd(1, .monotonic);
+            c.Sleep(1);
+            for (self.visits[start..end]) |*v| _ = v.fetchAdd(1, .monotonic);
+        }
+    };
+    const cpus = c.GetActiveProcessorCount(c.ALL_PROCESSOR_GROUPS);
+    for ([_]?u32{ 0, 1, 2, 4, null, 0xffffffff }) |workers| {
+        var probe = Probe{ .caller = c.GetCurrentThreadId() };
+        @import("render_rows.zig").run(&probe, probe.visits.len, 8, workers);
+        const limit = @max(1, @min(workers orelse cpus, cpus, 8));
+        try std.testing.expect(probe.peak.load(.monotonic) <= limit);
+        if (limit == 1) try std.testing.expectEqual(0, probe.foreign.load(.monotonic));
+        try std.testing.expectEqual(0, probe.active.load(.monotonic));
+        for (&probe.visits) |*v| try std.testing.expectEqual(1, v.load(.monotonic));
+    }
+}
+
 test "offscreen Direct2D ten-bit worker batches preserve pixels and row padding" {
     const a = std.testing.allocator;
     const width = 1919;
@@ -2731,6 +2805,46 @@ test "offscreen Direct2D ten-bit worker batches preserve pixels and row padding"
             pack.output = actual.ptr;
         } else try std.testing.expectEqualSlices(u8, expected, actual);
     }
+}
+
+test "offscreen Direct2D OpenType features affect pixels and stay per face" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var hashes: [2]u64 = undefined;
+    for ([_][]const u8{
+        "Calibri:pixelsize=36:fontfeatures=onum=0,Consolas:fontfeatures=ss01:fontfeatures=cv06=1",
+        "Calibri:pixelsize=36:fontfeatures=onum=1,Consolas:fontfeatures=ss01:fontfeatures=cv06=1",
+    }, &hashes) |spec, *hash| {
+        var cfg = Config{};
+        try cfg.set(arena.allocator(), "main", "font", .{ .str = spec });
+        var r = try Renderer.initConfigured(Metrics.scaled(96, .{}, 36), &cfg);
+        defer r.deinit();
+        for (&r.styles) |*list| {
+            try std.testing.expectEqual(2, list.count);
+            const secondary = list.faces[1].typography;
+            try std.testing.expect(secondary != null);
+            try std.testing.expectEqual(2, secondary.*.lpVtbl.*.GetFontFeatureCount.?(secondary));
+            var item: c.DWRITE_FONT_FEATURE = undefined;
+            try std.testing.expect(secondary.*.lpVtbl.*.GetFontFeature.?(secondary, 1, &item) >= 0);
+            try std.testing.expectEqual(std.mem.readInt(u32, "cv06", .little), item.nameTag);
+            try std.testing.expectEqual(1, item.parameter);
+        }
+        var surface = try GammaInk.sized(&r, 240, 80);
+        defer surface.deinit();
+        const rt = surface.target;
+        const api = rt.*.lpVtbl.*;
+        api.BeginDraw.?(rt);
+        api.Clear.?(rt, &.{ .a = 1 });
+        surface.brush.*.lpVtbl.*.SetColor.?(surface.brush, &.{ .r = 1, .g = 1, .b = 1, .a = 1 });
+        r.styles[0].faces[0].drawText(r.text_factory, @ptrCast(rt), @ptrCast(surface.brush), wide("0123456789"), .{ .right = 240, .bottom = 80 }, 0);
+        if (api.EndDraw.?(rt, null, null) < 0 or c.GdiFlush() == 0) return error.DrawFailed;
+        const pixels = surface.pixels[0 .. 240 * 80];
+        var ink: u32 = 0;
+        for (pixels) |pixel| ink += pixel[0];
+        try std.testing.expect(ink > 255);
+        hash.* = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
+    }
+    try std.testing.expect(hashes[0] != hashes[1]);
 }
 
 test "offscreen Direct2D reduces a Calibri bitmap strike onto a transparent glyph layer" {
@@ -2940,6 +3054,70 @@ test "offscreen Direct2D scaled client border follows window state and padding" 
     try std.testing.expectError(error.InvalidBorderWidth, m.setFrame(&cfg));
 }
 
+test "offscreen Direct2D point spacing, offsets and decorations scale across DPI" {
+    const white = grid.Rgb{ .r = 255, .g = 255, .b = 255 };
+    const glyph = grid.Glyph{ .x = 0, .y = 0, .text = wide("I"), .fg = white, .bg = .{}, .bold = false, .italic = false, .strike = false, .underline = .none };
+    var lines = glyph;
+    lines.x = 1;
+    lines.text = wide(" ");
+    lines.underline = .single;
+    lines.strike = true;
+    for ([_]u32{ 96, 144, 192 }, [_]usize{ 2, 3, 4 }) |dpi, step| {
+        var cfg = Config{ .font_px = 16, .gamma_correct = false };
+        cfg.layout.line_height = .{ .size = 24 };
+        cfg.layout.underline_offset = .{ .size = 1.5 };
+        cfg.layout.underline = .{ .size = 1.5 };
+        cfg.layout.strike = .{ .size = 1, .pixels = true };
+        var origin: [2]usize = undefined;
+        var advance: usize = undefined;
+        for ([_]bool{ false, true }) |shift| {
+            if (shift) {
+                cfg.layout.spacing = .{ .size = 3 };
+                cfg.layout.x = .{ .size = 1.5 };
+                cfg.layout.y = .{ .size = -1.5 };
+            }
+            var r = try Renderer.initConfigured(Metrics.fromDpi(dpi, dpi, .{}, &cfg), &cfg);
+            defer r.deinit();
+            const m = r.metrics;
+            try std.testing.expectEqual(step * 16, m.height);
+            if (!shift) advance = m.width else try std.testing.expectEqual(advance + 2 * step, m.width);
+            const w = 128;
+            var surface = try GammaInk.sized(&r, w, 96);
+            defer surface.deinit();
+            r.target = surface.target;
+            r.brush = surface.brush;
+            defer {
+                r.target = null;
+                r.brush = null;
+            }
+            try r.paintFrame(.{ .right = w, .bottom = 96 }, &.{ glyph, lines }, &.{}, null, &cfg, cfg.activeColors(), .{}, false);
+            if (c.GdiFlush() == 0) return error.FlushFailed;
+            var left: usize = m.width;
+            var top: usize = m.height;
+            const underline_y = @as(usize, @intFromFloat(r.placement.baseline)) + step;
+            const strike_y: usize = @intFromFloat(r.placement.strike);
+            for (0..m.height) |y| {
+                const row = surface.pixels[(m.top + y) * w + m.left ..];
+                for (0..m.width) |x| {
+                    if (row[x][0] != 0) {
+                        left = @min(left, x);
+                        top = @min(top, y);
+                    }
+                    const line = y == strike_y or (y >= underline_y and y < underline_y + step);
+                    try std.testing.expectEqual(@as(u8, if (line) 255 else 0), row[m.width + x][0]);
+                }
+            }
+            try std.testing.expect(left < m.width and top < m.height);
+            if (!shift) {
+                origin = .{ left, top };
+            } else {
+                try std.testing.expectEqual(origin[0] + step, left);
+                try std.testing.expectEqual(origin[1], top + step);
+            }
+        }
+    }
+}
+
 test "offscreen Direct2D overlay defaults follow OSC palette changes and explicit theme colors win" {
     var cfg = Config{};
     var r = try Renderer.init(Metrics.scaled(96, .{}, 16), wide("Consolas"));
@@ -3001,6 +3179,41 @@ test "offscreen Direct2D overlay defaults follow OSC palette changes and explici
     }
 }
 
+test "offscreen Direct2D URL labels draw BMP suffixes after prefix filtering" {
+    var cfg = Config{ .gamma_correct = false };
+    var r = try Renderer.initConfigured(Metrics.scaled(96, .{}, 24), &cfg);
+    defer r.deinit();
+    const w = 240;
+    const h = 96;
+    var surface = try GammaInk.sized(&r, w, h);
+    defer surface.deinit();
+    r.target = surface.target;
+    r.brush = surface.brush;
+    defer {
+        r.target = null;
+        r.brush = null;
+    }
+    var links = Links{ .action = .copy };
+    defer links.arena.deinit();
+    try links.items.append(links.arena.allocator(), .{ .x = 0, .y = 0, .uri = "https://example.invalid", .label = wide("ä") });
+    const view = grid.Grid{ .jump_colors = .{ .{ .r = 255 }, .{ .b = 255 } } };
+    var hashes: [4]u64 = undefined;
+    for ([_][]const u16{ wide("ä"), wide("é"), wide("äé"), wide("éä") }, 0..) |label, i| {
+        links.items.items[0].label = label;
+        links.used = @intFromBool(i >= 2);
+        links.prefix[0] = 'ä';
+        try r.paintFrame(.{ .right = w, .bottom = h }, &.{}, &view, null, &cfg, cfg.activeColors(), .{ .links = &links }, false);
+        if (c.GdiFlush() == 0) return error.FlushFailed;
+        const pixels = surface.pixels[0 .. w * h];
+        hashes[i] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(pixels));
+        var ink: usize = 0;
+        for (pixels) |px| ink += @intFromBool(px[2] > 32);
+        try std.testing.expectEqual(i != 3, ink > 0);
+    }
+    try std.testing.expect(hashes[0] != hashes[1]);
+    try std.testing.expectEqual(hashes[1], hashes[2]);
+}
+
 test "offscreen Direct2D hollow block survives DECSCUSR, RIS and cursor configuration changes" {
     var cfg = Config{};
     var r = try Renderer.init(Metrics.scaled(96, .{}, 16), wide("Consolas"));
@@ -3009,6 +3222,9 @@ test "offscreen Direct2D hollow block survives DECSCUSR, RIS and cursor configur
     r.metrics.height = 24;
     r.metrics.left = 0;
     r.metrics.top = 0;
+    // Use a matching synthetic font for this 12x24 cell: the cursor fills rows 22–23.
+    r.placement.underline_origin = 20;
+    r.placement.font_underline_height = 2;
     var surface = try GammaInk.sized(&r, 48, 48);
     defer surface.deinit();
     r.target = surface.target;
@@ -3191,30 +3407,65 @@ test "offscreen Direct2D pixels preserve compressed text, selection and Sixel bo
     }
 }
 
-fn sampleFrame(hwnd: c.HWND, x: i32, y: i32) !u32 {
-    const dc = c.GetDC(hwnd) orelse return error.NoWindowDC;
-    defer _ = c.ReleaseDC(hwnd, dc);
-    const target = c.CreateCompatibleDC(dc) orelse return error.NoCaptureDC;
-    defer _ = c.DeleteDC(target);
-    const bitmap = c.CreateCompatibleBitmap(dc, 240, 126) orelse return error.NoBitmap;
-    defer _ = c.DeleteObject(bitmap);
-    const old = c.SelectObject(target, bitmap) orelse return error.SelectBitmap;
-    defer _ = c.SelectObject(target, old);
-    if (c.PrintWindow(hwnd, target, 3) == 0) return error.CaptureFailed;
-    return c.GetPixel(target, x, y);
-}
+// Keep all assertions about a presented frame on a single PrintWindow image.
+const PixelCapture = struct {
+    dc: c.HDC,
+    bitmap: c.HBITMAP,
+    saved: c.HGDIOBJ,
+
+    fn init(hwnd: c.HWND) !PixelCapture {
+        const dc = c.GetDC(hwnd) orelse return error.NoWindowDC;
+        defer _ = c.ReleaseDC(hwnd, dc);
+        const target = c.CreateCompatibleDC(dc) orelse return error.NoCaptureDC;
+        errdefer _ = c.DeleteDC(target);
+        const bitmap = c.CreateCompatibleBitmap(dc, 240, 126) orelse return error.NoBitmap;
+        errdefer _ = c.DeleteObject(bitmap);
+        const old = c.SelectObject(target, bitmap) orelse return error.SelectBitmap;
+        return .{ .dc = target, .bitmap = bitmap, .saved = old };
+    }
+
+    fn deinit(self: PixelCapture) void {
+        _ = c.SelectObject(self.dc, self.saved);
+        _ = c.DeleteObject(self.bitmap);
+        _ = c.DeleteDC(self.dc);
+    }
+
+    fn pixel(self: PixelCapture, x: i32, y: i32) u32 {
+        return c.GetPixel(self.dc, x, y);
+    }
+
+    fn snapshot(frame: PixelCapture, hwnd: c.HWND) !void {
+        // EndDraw on the software target can leave GDI work batched.
+        // Present on DXGI can return before composition completes.
+        if (c.GdiFlush() == 0 or c.DwmFlush() < 0) return error.FrameFlush;
+        if (c.PrintWindow(hwnd, frame.dc, 3) == 0) return error.CaptureFailed;
+    }
+
+    fn matching(hwnd: c.HWND, x: i32, y: i32, expected: u32) !PixelCapture {
+        const frame = try init(hwnd);
+        errdefer frame.deinit();
+        try frame.snapshot(hwnd);
+        for (0..51) |attempt| {
+            if (frame.pixel(x, y) == expected) return frame;
+            if (attempt == 50) break;
+            c.Sleep(10);
+            if (c.PrintWindow(hwnd, frame.dc, 3) == 0) return error.CaptureFailed;
+        }
+        try @import("desktop_state").requireVisible();
+        std.debug.print("Frame ({d},{d}) expected=0x{x} actual=0x{x} adjacent=0x{x}/0x{x}\n", .{
+            x, y, expected, frame.pixel(x, y), frame.pixel(x + 1, y), frame.pixel(x, y + 1),
+        });
+        return error.FrameMismatch;
+    }
+};
 
 fn expectFrame(hwnd: c.HWND, expected: u32) !void {
     try expectPixel(hwnd, 50, 50, expected);
 }
 
 fn expectPixel(hwnd: c.HWND, x: i32, y: i32, expected: u32) !void {
-    // Present may return before the desktop compositor consumes the frame.
-    for (0..50) |_| {
-        if (try sampleFrame(hwnd, x, y) == expected) return;
-        c.Sleep(10);
-    }
-    try std.testing.expectEqual(expected, try sampleFrame(hwnd, x, y));
+    const frame = try PixelCapture.matching(hwnd, x, y, expected);
+    frame.deinit();
 }
 
 fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
@@ -3279,10 +3530,14 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
     for ([_]grid.CursorStyle{ .block, .beam, .hollow, .underline }) |style| {
         try renderer.draw(hwnd, &.{}, &view, null, &cfg, .{}, false);
         try expectFrame(hwnd, 0);
-        renderer.metrics.top = if (style == .underline) 51 - renderer.metrics.height else 50;
+        // Keep the color probe at (50, 50) even when the font leaves extra
+        // space below the cursor. This fixture uses unmodified font metrics.
+        const line = renderer.placement.underline_height;
+        const row = @min(renderer.placement.underline + line, @as(f32, @floatFromInt(renderer.metrics.height)) - line);
+        renderer.metrics.top = if (style == .underline) 50 - @as(u16, @intFromFloat(row)) else 50;
         view.cursor_style = style;
         try renderer.draw(hwnd, &.{}, &view, pos, &cfg, .{}, false);
-        errdefer std.debug.print("cursor {s} software={} dpi={} adjacent={x}/{x}/{x}\n", .{ @tagName(style), renderer.software, c.GetDpiForWindow(hwnd), sampleFrame(hwnd, 51, 50) catch 0, sampleFrame(hwnd, 50, 51) catch 0, sampleFrame(hwnd, 51, 51) catch 0 });
+        errdefer std.debug.print("cursor {s} software={} dpi={}\n", .{ @tagName(style), renderer.software, c.GetDpiForWindow(hwnd) });
         try expectFrame(hwnd, 0x33ff11);
     }
     renderer.metrics.top = 50;
@@ -3299,9 +3554,9 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
         glyph.bg = .{ .r = 0, .g = 0, .b = 0 };
         var ink = try GammaInk.init(renderer);
         defer ink.deinit();
-        const format = renderer.formatFor(glyph.text, 0);
-        const first = try ink.glyph(renderer, glyph.text, format, glyph.fg, glyph.bg, .{});
-        try std.testing.expect(first == try ink.glyph(renderer, glyph.text, format, glyph.fg, glyph.bg, .{}));
+        const selected_face = renderer.faceFor(glyph.text, 0);
+        const first = try ink.glyph(renderer, glyph.text, selected_face, glyph.fg, glyph.bg, .{});
+        try std.testing.expect(first == try ink.glyph(renderer, glyph.text, selected_face, glyph.fg, glyph.bg, .{}));
         try renderer.draw(hwnd, &.{glyph}, &view, null, &.{ .gamma_correct = true }, .{}, false);
         for (ink.pixels[0 .. ink.width * ink.height], 0..) |px, i| {
             if (px[0] < 30 or px[0] > 230 or i % ink.width >= renderer.metrics.width) continue;
@@ -3320,11 +3575,11 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
             upper[@intCast(y * 32 + x)] = 0xff0000ff;
             try renderer.draw(hwnd, &.{glyph}, &view, null, &.{ .gamma_correct = true }, .{ .images = &layers }, false);
             try expectPixel(hwnd, 50 + x, 50 + y, 0xff0000 + edge * 0x0101);
-            const changed = try ink.glyph(renderer, glyph.text, format, red, glyph.bg, .{});
+            const changed = try ink.glyph(renderer, glyph.text, selected_face, red, glyph.bg, .{});
             try std.testing.expect(changed != first and ink.pixels[i][2] > ink.pixels[i][0]);
             const translucent = Config{ .gamma_correct = true, .dark = .{ .alpha = 0.5, .alpha_mode = .all } };
-            _ = try ink.glyph(renderer, glyph.text, format, glyph.fg, glyph.bg, .{});
-            _ = try ink.glyph(renderer, glyph.text, format, glyph.fg, glyph.bg, .{ .alpha = 0.5 });
+            _ = try ink.glyph(renderer, glyph.text, selected_face, glyph.fg, glyph.bg, .{});
+            _ = try ink.glyph(renderer, glyph.text, selected_face, glyph.fg, glyph.bg, .{ .alpha = 0.5 });
             const partial = ink.pixels[i];
             try std.testing.expect(partial[3] > 0 and partial[3] < 255 and partial[0] < edge);
             try renderer.draw(hwnd, &.{glyph}, &view, null, &translucent, .{}, false);
@@ -3337,9 +3592,31 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
             try expectPixel(hwnd, 50 + x, 50 + y, edge * 0x010101);
             options.dark.alpha_mode = .matching;
             try renderer.draw(hwnd, &.{explicit}, &view, null, &options, .{}, false);
-            try expectPixel(hwnd, 50 + x, 50 + y, @as(u32, partial[0]) * 0x010101);
+            const previous_edge = @as(u32, partial[0]) * 0x010101;
+            const previous_frame = try PixelCapture.matching(hwnd, 50 + x, 50 + y, previous_edge);
+            defer previous_frame.deinit();
+            // Outside the glyph, the lower bitmap has a solid red corner.
+            // Use it to identify the presentation independently of the edge.
+            const previous_corner = previous_frame.pixel(80, 80);
+            try std.testing.expect(previous_corner != 0xff);
+            const current = try PixelCapture.init(hwnd);
+            defer current.deinit();
             try renderer.draw(hwnd, &.{glyph}, &view, null, &translucent, .{ .images = &layers }, false);
-            try expectPixel(hwnd, 50 + x, 50 + y, 0xff0000 + edge * 0x0101);
+            try current.snapshot(hwnd);
+            for (0..50) |attempt| {
+                if (current.pixel(80, 80) == 0xff) break;
+                // Re-present once only if both samples still identify the
+                // preceding frame. A wrong edge on the new frame must fail.
+                if (attempt == 1 and current.pixel(80, 80) == previous_corner and current.pixel(50 + x, 50 + y) == previous_edge) {
+                    try renderer.draw(hwnd, &.{glyph}, &view, null, &translucent, .{ .images = &layers }, false);
+                    try current.snapshot(hwnd);
+                    continue;
+                }
+                c.Sleep(10);
+                if (c.PrintWindow(hwnd, current.dc, 3) == 0) return error.CaptureFailed;
+            }
+            try std.testing.expectEqual(@as(u32, 0xff), current.pixel(80, 80));
+            try std.testing.expectEqual(0xff0000 + edge * 0x0101, current.pixel(50 + x, 50 + y));
             break;
         } else return error.NoAntialiasedEdge;
     }
@@ -3395,9 +3672,11 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
             tile.fg = green;
         }
         try renderer.draw(hwnd, &tiles, &view, null, &cfg, .{}, false);
-        for (50..74) |x| try expectPixel(hwnd, @intCast(x), 52, 0x33ff11);
+        const tiles_frame = try PixelCapture.matching(hwnd, 50, 52, 0x33ff11);
+        defer tiles_frame.deinit();
+        for (50..74) |x| try std.testing.expectEqual(@as(u32, 0x33ff11), tiles_frame.pixel(@intCast(x), 52));
         const mid: i32 = 50 + @as(i32, (renderer.metrics.height - 1) / 2);
-        for (74..98) |x| try expectPixel(hwnd, @intCast(x), mid, 0x33ff11);
+        for (74..98) |x| try std.testing.expectEqual(@as(u32, 0x33ff11), tiles_frame.pixel(@intCast(x), mid));
         var samples: [5]grid.Glyph = @splat(selected);
         for (&samples, [_]grid.Underline{ .single, .double, .curly, .dotted, .dashed }, 0..) |*cell, style, i| {
             cell.x = @intCast(i);
@@ -3408,21 +3687,48 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
             cell.overline = true;
             cell.strike = true;
         }
+        const points = [_]struct { i32, i32, u32 }{
+            .{ 50, 62, 0x33ff11 },
+            .{ 50, 50, 0x2028dc },
+            .{ 50, 56, 0x2028dc },
+            .{ 50, 64, 0 },
+            .{ 62, 62, 0x33ff11 },
+            .{ 62, 63, 0 },
+            .{ 62, 64, 0x33ff11 },
+            .{ 74, 63, 0x33ff11 },
+            .{ 75, 62, 0x33ff11 },
+            .{ 78, 64, 0x33ff11 },
+            .{ 86, 62, 0x33ff11 },
+            .{ 87, 62, 0 },
+            .{ 101, 62, 0x33ff11 },
+            .{ 102, 62, 0 },
+        };
+        const decorations = try PixelCapture.init(hwnd);
+        defer decorations.deinit();
         try renderer.draw(hwnd, &samples, &view, null, &cfg, .{}, false);
-        try expectPixel(hwnd, 50, 62, 0x33ff11);
-        try expectPixel(hwnd, 50, 50, 0x2028dc);
-        try expectPixel(hwnd, 50, 56, 0x2028dc);
-        try expectPixel(hwnd, 50, 64, 0);
-        try expectPixel(hwnd, 62, 62, 0x33ff11);
-        try expectPixel(hwnd, 62, 63, 0);
-        try expectPixel(hwnd, 62, 64, 0x33ff11);
-        try expectPixel(hwnd, 74, 63, 0x33ff11);
-        try expectPixel(hwnd, 75, 62, 0x33ff11);
-        try expectPixel(hwnd, 78, 64, 0x33ff11);
-        try expectPixel(hwnd, 86, 62, 0x33ff11);
-        try expectPixel(hwnd, 87, 62, 0);
-        try expectPixel(hwnd, 101, 62, 0x33ff11);
-        try expectPixel(hwnd, 102, 62, 0);
+        try decorations.snapshot(hwnd);
+        // The first green underline pixel is also green in the block frame.
+        // Only re-present if every sampled pixel still matches that frame.
+        wait: for (0..50) |attempt| {
+            for (points) |point| {
+                if (decorations.pixel(point[0], point[1]) != tiles_frame.pixel(point[0], point[1])) break :wait;
+            }
+            if (attempt == 1) {
+                try renderer.draw(hwnd, &samples, &view, null, &cfg, .{}, false);
+                try decorations.snapshot(hwnd);
+            } else {
+                c.Sleep(10);
+                if (c.PrintWindow(hwnd, decorations.dc, 3) == 0) return error.CaptureFailed;
+            }
+        }
+        for (points) |point| {
+            const actual = decorations.pixel(point[0], point[1]);
+            if (actual != point[2]) {
+                try @import("desktop_state").requireVisible();
+                std.debug.print("Decoration ({d},{d}) expected=0x{x} actual=0x{x} previous=0x{x}\n", .{ point[0], point[1], point[2], actual, tiles_frame.pixel(point[0], point[1]) });
+                return error.FrameMismatch;
+            }
+        }
         samples[0].blink = true;
         view.blink_dim = true;
         view.intensity.dim_amount = 2;
@@ -3464,7 +3770,7 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
         const pos_text = renderer.search_caret.?;
         var mask = try GammaInk.sized(renderer, previous.width, previous.height);
         defer mask.deinit();
-        const bmp = try mask.raster(renderer, text, renderer.formatFor(text, 0), red, green, null, .{
+        const bmp = try mask.raster(renderer, text, renderer.faceFor(text, 0), red, green, null, .{
             .left = 0,
             .top = 0,
             .right = @floatFromInt(rc.right),
@@ -3490,11 +3796,12 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
     const joined = try SearchBox.init(a, &query, 0, 0);
     try std.testing.expectEqualSlices(u16, wide("│👩🏽‍💻"), joined.text[joined.caret..]);
     try renderer.draw(hwnd, &.{}, &view, null, &cfg, .{ .search = joined }, false);
-    try expectPixel(hwnd, rc.right - 2, rc.bottom - 2, 0x2028dc);
+    const joined_frame = try PixelCapture.matching(hwnd, rc.right - 2, rc.bottom - 2, 0x2028dc);
+    defer joined_frame.deinit();
     const anchor = renderer.search_caret.?;
     var caret_pixels: usize = 0;
     for (0..previous.width) |offset| {
-        const pixel = try sampleFrame(hwnd, anchor.x + @as(i32, @intCast(offset)), anchor.y + previous.height / 2);
+        const pixel = joined_frame.pixel(anchor.x + @as(i32, @intCast(offset)), anchor.y + previous.height / 2);
         if (pixel != 0x2028dc and pixel != 0xffffffff) caret_pixels += 1;
     }
     try std.testing.expect(caret_pixels != 0);
@@ -3514,8 +3821,9 @@ fn expectOverlayColors(renderer: *Renderer, hwnd: c.HWND) !void {
     view.last_selected_row = @intCast(@divTrunc(rc.bottom, previous.height) - 1);
     try renderer.draw(hwnd, &.{}, &view, null, &cfg, .{ .search = try SearchBox.init(a, &query, 1, 1) }, false);
     try std.testing.expect(renderer.search_caret.?.y < bottom_anchor.y);
-    try expectPixel(hwnd, rc.right - 2, 1, 0x33ff11);
-    try expectPixel(hwnd, rc.right - 2, rc.bottom - 2, 0);
+    const moved = try PixelCapture.matching(hwnd, rc.right - 2, 1, 0x33ff11);
+    defer moved.deinit();
+    try std.testing.expectEqual(@as(u32, 0), moved.pixel(rc.right - 2, rc.bottom - 2));
 }
 
 test "unavailable Pipe sources never start a receiver" {
@@ -3623,6 +3931,7 @@ fn checkModalExit(state: *Window) !void {
         }
     };
     for (std.enums.values(ClipboardProbe.Action)) |action| {
+        errdefer std.debug.print("clipboard dialog {s}: fired={} cancelled={}\n", .{ @tagName(action), ClipboardProbe.fired, ClipboardProbe.cancelled });
         ClipboardProbe.action = action;
         ClipboardProbe.cancelled = false;
         ClipboardProbe.fired = false;
@@ -3687,6 +3996,7 @@ fn checkModalExit(state: *Window) !void {
         defer _ = c.CloseHandle(signal);
         Probe.signal = signal;
         Probe.ticks = 0;
+        errdefer std.debug.print("modal exit case {d}: ticks={d}\n", .{ i, Probe.ticks });
         defer state.discardCommands();
         var task: Session = undefined;
         task.process = signal;
@@ -3777,6 +4087,32 @@ test "clipboard application commands never extend a drag across screen changes" 
 }
 
 test "clipboard application commands honor focus, defaults and remapping" {
+    try isolatedInputTest(checkClipboardCommands, .{});
+}
+
+fn isolatedInputTest(comptime runTest: anytype, comptime args: anytype) !void {
+    // WM_APPCOMMAND and mouse messages get Alt/Win from the thread queue. Keep
+    // physical modifiers and unrelated activation changes out of this probe.
+    var name: [80]u8 = undefined;
+    const label = try std.fmt.bufPrint(&name, "TermoleInput-{d}-{d}\x00", .{ c.GetCurrentProcessId(), c.GetTickCount64() });
+    const desktop = c.CreateDesktopA(label.ptr, null, null, 0, c.GENERIC_ALL, null) orelse return error.CreateDesktop;
+    defer _ = c.CloseDesktop(desktop);
+    const Worker = struct {
+        fn run(target: c.HDESK, result: *anyerror!void) void {
+            if (c.SetThreadDesktop(target) == 0 or c.GetThreadDesktop(c.GetCurrentThreadId()) != target) return;
+            result.* = @call(.auto, runTest, args);
+            result.* catch |err| std.debug.print("isolated input test: {s}\n", .{@errorName(err)});
+        }
+    };
+    var result: anyerror!void = error.SetDesktop;
+    const worker = try std.Thread.spawn(.{}, Worker.run, .{ desktop, &result });
+    worker.join();
+    return result;
+}
+
+fn checkClipboardCommands() !void {
+    var stage: []const u8 = "bindings";
+    errdefer std.debug.print("clipboard commands failed during {s}\n", .{stage});
     try register();
     defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
     const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole command test"), c.WS_POPUP, 0, 0, 240, 126, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
@@ -3820,6 +4156,7 @@ test "clipboard application commands honor focus, defaults and remapping" {
     try std.testing.expectError(error.DuplicateBinding, keys.validate());
     try keys.set(a, "quit", "none");
     try std.testing.expectEqual(try Chord.parse("Shift+XF86Copy"), Window.appChord((c.APPCOMMAND_COPY << 16) | c.MK_SHIFT).?);
+    stage = "focus and remapped paste";
     active = &state;
     defer active = null;
     _ = c.SendMessageW(hwnd, c.WM_APPCOMMAND, @intFromPtr(hwnd), command);
@@ -3843,6 +4180,7 @@ test "clipboard application commands honor focus, defaults and remapping" {
         "XF86AudioRecord",    "XF86AudioForward", "XF86AudioRewind",
         "XF86AudioMicMute",   "XF86ChannelUp",    "XF86ChannelDown",
     }) |id, name| {
+        stage = name;
         try std.testing.expectEqual(try Chord.parse(name), Window.appChord(id << 16).?);
         try std.testing.expectEqual(1, c.SendMessageW(hwnd, c.WM_APPCOMMAND, @intFromPtr(hwnd), id << 16));
         try std.testing.expect(state.search != null);
@@ -3852,6 +4190,7 @@ test "clipboard application commands honor focus, defaults and remapping" {
     defer state.last_query.deinit(allocator);
     defer if (state.search) |*search| search.deinit();
     defer if (state.primary_text) |bytes| allocator.free(bytes);
+    stage = "search and primary selection";
     state.terminal.write("中文 🦀 a b");
     try state.find(.start);
     state.primary_text = try allocator.dupe(u8, "中文\r\n🦀\ra\nb");
@@ -3883,12 +4222,15 @@ test "clipboard application commands honor focus, defaults and remapping" {
     state.terminal.write("\x1bcunrelated");
     try state.find(.commit);
     try std.testing.expectEqualStrings("XFOOY", state.primary_text.?);
+    stage = "URL cancellation";
     try state.settings.url_bindings.set(a, "cancel", "Find");
-    state.links = .{ .action = .copy, .alphabet = "AS" };
+    state.links = .{ .action = .copy, .alphabet = wide("AS") };
     defer state.endLinks();
     try std.testing.expectEqual(1, c.SendMessageW(hwnd, c.WM_APPCOMMAND, @intFromPtr(hwnd), c.APPCOMMAND_FIND << 16));
     try std.testing.expect(state.links == null and state.search == null);
+    stage = "modal exit";
     try checkModalExit(&state);
+    stage = "queued commands after close";
     // The dialog pumps posted commands even before the main loop can
     // observe closing. Later requests must not change the target window.
     defer state.discardCommands();
@@ -3998,7 +4340,243 @@ test "offscreen Direct2D reload isolates pending bell, notification and shell ev
     try exerciseRendererReload(.alerts);
 }
 
-fn exerciseRendererReload(which: enum { surface, failed_transfer, alerts }) !void {
+test "offscreen Direct2D floating window snaps, defers reflow and preserves the grid on zoom" {
+    try exerciseRendererReload(.resize);
+}
+
+fn exerciseFloatingResize(state: *Window) !void {
+    const hwnd = state.hwnd;
+    state.settings.decorations = .none;
+    try state.syncFrame(false);
+    active = state;
+    defer active = null;
+    const m = state.renderer.metrics;
+    const target = try m.framedRect(.{ .unit = .chars, .width = 53, .height = 16 }, frameStyle(&state.settings, false));
+    var proposed = target;
+    proposed.right += 1;
+    proposed.bottom -= 1;
+    const unsnapped = proposed;
+    state.settings.resize_delay_ms = 60000;
+    _ = c.SendMessageW(hwnd, c.WM_ENTERSIZEMOVE, 0, 0);
+    const ptr: c.LPARAM = @bitCast(@intFromPtr(&proposed));
+    try std.testing.expectEqual(1, c.SendMessageW(hwnd, c.WM_SIZING, c.WMSZ_BOTTOMRIGHT, ptr));
+    try std.testing.expectEqual(target, proposed);
+    state.settings.resize_by_cells = false;
+    proposed = unsnapped;
+    _ = c.SendMessageW(hwnd, c.WM_SIZING, c.WMSZ_BOTTOMRIGHT, ptr);
+    try std.testing.expectEqual(unsnapped, proposed);
+    const original = state.grid_cols;
+    try state.fitGrid(target);
+    try std.testing.expect(state.resize_due != null);
+    // A stale timer from an earlier drag must not commit the latest size.
+    _ = c.SendMessageW(hwnd, c.WM_TIMER, 7, 0);
+    try std.testing.expectEqual(original, state.grid_cols);
+    state.resize_due = 0;
+    _ = c.SendMessageW(hwnd, c.WM_TIMER, 7, 0);
+    try std.testing.expect(state.resize_due == null and state.grid_cols == 53 and state.grid_rows == 16);
+    var larger = target;
+    larger.right += m.width;
+    try state.fitGrid(larger);
+    try std.testing.expect(state.resize_due != null and state.grid_cols == 53);
+    _ = c.SendMessageW(hwnd, c.WM_EXITSIZEMOVE, 0, 0);
+    try std.testing.expect(state.resize_due == null and state.grid_cols == 54);
+    state.settings.resize_delay_ms = 0;
+    _ = c.SendMessageW(hwnd, c.WM_ENTERSIZEMOVE, 0, 0);
+    try state.fitGrid(target);
+    try std.testing.expect(state.resize_due == null and state.grid_cols == 53);
+    _ = c.SendMessageW(hwnd, c.WM_EXITSIZEMOVE, 0, 0);
+
+    try state.changeScale(96, .{ .factor = 1.5 }, null);
+    try std.testing.expect(state.grid_cols == 53 and state.grid_rows == 16);
+    var zoomed: c.RECT = undefined;
+    try std.testing.expect(c.GetClientRect(hwnd, &zoomed) != 0 and zoomed.right > target.right);
+    state.settings.resize_keep_grid = false;
+    try state.changeScale(96, .{}, null);
+    var restored: c.RECT = undefined;
+    try std.testing.expect(c.GetClientRect(hwnd, &restored) != 0);
+    try std.testing.expectEqual(zoomed, restored);
+    try std.testing.expect(state.grid_cols > 53 and state.grid_rows > 16);
+
+    const cols = state.grid_cols;
+    const rows = state.grid_rows;
+    try state.replaceSettings(.{ .decorations = .none, .font_px = 24 }, std.heap.ArenaAllocator.init(std.testing.allocator));
+    try std.testing.expect(state.grid_cols == cols and state.grid_rows == rows);
+    var reloaded: c.RECT = undefined;
+    try std.testing.expect(c.GetClientRect(hwnd, &reloaded) != 0 and reloaded.right > restored.right);
+    try state.replaceSettings(.{ .decorations = .none, .resize_keep_grid = false }, std.heap.ArenaAllocator.init(std.testing.allocator));
+    try std.testing.expect(c.GetClientRect(hwnd, &restored) != 0);
+    try std.testing.expectEqual(reloaded, restored);
+    try std.testing.expect(state.grid_cols > cols and state.grid_rows > rows);
+}
+
+test "offscreen Direct2D theme and bold settings recolor existing indexed and RGB cells" {
+    try exerciseRendererReload(.colors);
+}
+
+fn expectColorBlocks(state: *Window, expected: [4]u24) !void {
+    const r = &state.renderer;
+    try state.view.begin(state.terminal.handle);
+    const cells = try state.view.finish(state.storage.allocator());
+    try r.draw(state.hwnd, cells, &state.view, null, &state.settings, .{}, false);
+    const frame = try readWarpFrame(r);
+    defer std.testing.allocator.free(frame.pixels);
+    const m = r.metrics;
+    for (expected, 0..) |want, i| {
+        const color = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, m.left + i * m.width + m.width / 2, m.top + m.height / 2);
+        try std.testing.expectEqual(want, @as(u24, color.r) << 16 | @as(u24, color.g) << 8 | color.b);
+    }
+}
+
+test "offscreen Direct2D URL styles follow OSC 8 policy and URL mode" {
+    try exerciseRendererReload(.urls);
+}
+
+fn exerciseUrlStyles(state: *Window) !void {
+    const cfg = &state.settings;
+    try std.testing.expect(cfg.osc8_underline == .@"url-mode" and cfg.url_style == .dotted);
+    const r = &state.renderer;
+    const a = state.storage.allocator();
+    try cfg.set(a, "colors", "urls", .{ .str = "ff00ff" });
+    try state.applyColors(cfg);
+    try r.createTarget(state.hwnd, 480, 240, c.D3D_DRIVER_TYPE_WARP);
+    // The two lines have different targets. Skip the first label cell.
+    state.terminal.write("\x1b]8;;https://a.org\x07linked text\x1b]8;;\x07\r\nhttps://b.org");
+    try state.terminal.beginFrame(&state.view);
+    const plain = try state.view.finish(a);
+    var links = Links{ .action = .copy };
+    defer links.arena.deinit();
+    try links.collect(state.terminal, &state.view, cfg, null);
+    try std.testing.expectEqual(2, links.items.items.len);
+    const m = r.metrics;
+    const step: usize = @intFromFloat(m.stroke);
+    // Three rows of six stroke units. Bit zero is the leftmost sample.
+    const Pattern = [3]u6;
+    const blank: Pattern = .{ 0, 0, 0 };
+    for ([_]struct { []const u8, Pattern }{
+        .{ "none", blank },
+        .{ "single", .{ 63, 0, 0 } },
+        .{ "double", .{ 63, 0, 63 } },
+        .{ "curly", .{ 6, 9, 48 } },
+        .{ "dotted", .{ 21, 0, 0 } },
+        .{ "dashed", .{ 15, 0, 0 } },
+    }) |style| {
+        try cfg.set(a, "url", "style", .{ .str = style[0] });
+        for ([_][]const u8{ "url-mode", "always" }) |policy| {
+            try cfg.set(a, "url", "osc8-underline", .{ .str = policy });
+            for ([_]bool{ false, true, false }) |in_mode| {
+                try r.draw(state.hwnd, if (in_mode) links.cells else plain, &state.view, null, cfg, .{ .links = if (in_mode) &links else null }, false);
+                const frame = try readWarpFrame(r);
+                defer std.testing.allocator.free(frame.pixels);
+                for (0..2) |row| {
+                    var actual = blank;
+                    for (0..3) |dy| for (0..6) |dx| {
+                        const x = m.left + (dx + 12) * step;
+                        const y = m.top + (row + 1) * m.height - (3 - dy) * step;
+                        const pixel = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, x, y);
+                        if (pixel.r == 255 and pixel.g == 0 and pixel.b == 255) actual[dy] |= @as(u6, 1) << @intCast(dx);
+                    };
+                    const visible = in_mode or (row == 0 and cfg.osc8_underline == .always);
+                    errdefer std.debug.print("URL style={s} policy={s} mode={} row={d}\n", .{ style[0], policy, in_mode, row });
+                    try std.testing.expectEqual(if (visible) style[1] else blank, actual);
+                }
+            }
+        }
+    }
+}
+
+fn exerciseThemeColors(state: *Window) !void {
+    const cfg = &state.settings;
+    const a = state.storage.allocator();
+    try cfg.set(a, "colors-dark", "regular1", .{ .str = "102030" });
+    try cfg.set(a, "colors-dark", "bright1", .{ .str = "506070" });
+    try cfg.set(a, "colors-light", "regular1", .{ .str = "204060" });
+    try cfg.set(a, "colors-light", "bright1", .{ .str = "80a0c0" });
+    try state.renderer.createTarget(state.hwnd, 480, 240, c.D3D_DRIVER_TYPE_WARP);
+    try state.applyColors(cfg);
+    // Regular, bold indexed, bold matching dark regular1, bold unrelated RGB.
+    state.terminal.write("\x1b[31m█\x1b[1m█\x1b[38;2;16;32;48m█\x1b[38;2;1;3;5m█");
+    try expectColorBlocks(state, .{ 0x102030, 0x102030, 0x102030, 0x010305 });
+    try cfg.set(a, "main", "bold-text-in-bright", .{ .str = "palette-based" });
+    try cfg.set(a, "main", "initial-color-theme", .{ .str = "light" });
+    try state.applyColors(cfg);
+    try expectColorBlocks(state, .{ 0x204060, 0x80a0c0, 0x102030, 0x010305 });
+    try cfg.bindings.set(a, "color-theme-switch-dark", "F6");
+    try cfg.bindings.set(a, "color-theme-switch-light", "F7");
+    try cfg.bindings.set(a, "color-theme-toggle", "F8");
+    for ([_][]const u8{ "F6", "F6", "F7", "F7", "F8", "F8", "F6" }, [_]Config.Theme{ .dark, .dark, .light, .light, .dark, .light, .dark }) |key, theme| {
+        try pressWindowBinding(state, key);
+        try std.testing.expectEqual(theme, cfg.theme);
+        try expectColorBlocks(state, if (theme == .dark)
+            .{ 0x102030, 0x506070, 0x506070, 0x010305 }
+        else
+            .{ 0x204060, 0x80a0c0, 0x102030, 0x010305 });
+    }
+    try cfg.set(a, "main", "bold-text-in-bright", .{ .boolean = true });
+    try cfg.set(a, "tweak", "bold-text-in-bright-amount", .{ .number = 2 });
+    try state.applyColors(cfg);
+    try expectColorBlocks(state, .{ 0x102030, 0x878f97, 0x878f97, 0x808182 });
+}
+
+test "offscreen Direct2D scrollback indicator tracks history and hides at bottom" {
+    try exerciseRendererReload(.indicator);
+}
+
+fn exerciseIndicator(state: *Window) !void {
+    const cfg = &state.settings;
+    const a = state.storage.allocator();
+    const r = &state.renderer;
+    try cfg.set(a, "colors", "scrollback-indicator", .{ .str = "ffffff ff00ff" });
+    try state.applyColors(cfg);
+    try r.createTarget(state.hwnd, 480, 240, c.D3D_DRIVER_TYPE_WARP);
+    try state.terminal.resize(40, 10, r.metrics.width, r.metrics.height);
+    for (0..19) |_| state.terminal.write("row\r\n");
+    state.terminal.write("end");
+    var top: ?usize = null;
+    for ([_]struct { Terminal.Scroll, []const u8, []const u8, ?[]const u16 }{
+        .{ .top, "relative", "percentage", wide("0%") },
+        .{ .{ .lines = 5 }, "relative", "percentage", wide("50%") },
+        .{ .{ .lines = 0 }, "fixed", "line", wide("6") },
+        .{ .{ .lines = 0 }, "fixed", "历史", wide("历史") },
+        .{ .{ .lines = 0 }, "none", "历史", null },
+        .{ .bottom, "relative", "percentage", null },
+    }) |case| {
+        try cfg.set(a, "scrollback", "indicator-position", .{ .str = case[1] });
+        try cfg.set(a, "scrollback", "indicator-format", .{ .str = case[2] });
+        try state.terminal.scroll(case[0]);
+        try state.terminal.beginFrame(&state.view);
+        const cells = try state.view.finish(a);
+        var buffer: [24]u16 = undefined;
+        const indicator = Indicator.resolve(&state.view, cfg, &buffer);
+        if (case[3]) |label| {
+            try std.testing.expect(indicator != null);
+            try std.testing.expectEqualSlices(u16, label, indicator.?.label);
+        } else try std.testing.expect(indicator == null);
+        try r.draw(state.hwnd, cells, &state.view, null, cfg, .{}, false);
+        const frame = try readWarpFrame(r);
+        defer std.testing.allocator.free(frame.pixels);
+        var first: ?usize = null;
+        for (0..240) |y| {
+            for (360..480) |x| {
+                const pixel = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, x, y);
+                if (pixel.r == 255 and pixel.g == 0 and pixel.b == 255) {
+                    first = y;
+                    break;
+                }
+            }
+            if (first != null) break;
+        }
+        try std.testing.expectEqual(case[3] != null, first != null);
+        if (first) |y| {
+            if (top == null) top = y;
+            if (indicator.?.fraction == 0)
+                try std.testing.expectEqual(top.?, y)
+            else
+                try std.testing.expect(y > top.? + r.metrics.height);
+        }
+    }
+}
+
+fn exerciseRendererReload(which: enum { surface, failed_transfer, alerts, resize, colors, urls, indicator }) !void {
     try register();
     defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
     const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole depth reload"), c.WS_POPUP, 0, 0, 480, 240, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
@@ -4021,6 +4599,10 @@ fn exerciseRendererReload(which: enum { surface, failed_transfer, alerts }) !voi
     defer state.renderer.deinit();
     try state.updateSize();
     state.builtin_palette = try state.terminal.defaultPalette();
+    if (which == .resize) return exerciseFloatingResize(&state);
+    if (which == .colors) return exerciseThemeColors(&state);
+    if (which == .urls) return exerciseUrlStyles(&state);
+    if (which == .indicator) return exerciseIndicator(&state);
     if (which == .alerts) {
         defer state.runtime.deinit();
         state.settings.context = try state.runtime.evaluate(std.testing.io, state.storage.allocator(), &state.settings, "", "old.js");
@@ -4152,7 +4734,7 @@ fn exerciseRendererReload(which: enum { surface, failed_transfer, alerts }) !voi
     try std.testing.expect(std.mem.startsWith(u8, result, "survives"));
 }
 
-test "reload updates the primary font and preserves temporary taskbar identity" {
+test "fixed window reload updates the primary font and preserves temporary taskbar identity" {
     try register();
     defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
     const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole fallback zoom"), c.WS_POPUP, 0, 0, 480, 720, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
@@ -4160,7 +4742,7 @@ test "reload updates the primary font and preserves temporary taskbar identity" 
     var state = Window{
         .hwnd = hwnd,
         .source = .{ .io = std.testing.io, .path = null },
-        .settings = .{ .font_adjustment = .{ .pixels = 2 } },
+        .settings = .{ .font_adjustment = .{ .pixels = 2 }, .resize_keep_grid = false },
         .storage = std.heap.ArenaAllocator.init(std.testing.allocator),
         .renderer = undefined,
         .terminal = try Terminal.init(40, 10),
@@ -4184,7 +4766,7 @@ test "reload updates the primary font and preserves temporary taskbar identity" 
     state.handleAlerts();
     defer setAppId(hwnd, null) catch {};
     try expectAppId(hwnd, wide("Termole.BeforeReload"));
-    var cfg = Config{ .font_adjustment = .{ .pixels = 2 }, .app_id = wide("Termole.AfterReload") };
+    var cfg = Config{ .font_adjustment = .{ .pixels = 2 }, .resize_keep_grid = false, .app_id = wide("Termole.AfterReload") };
     {
         errdefer storage.deinit();
         try cfg.set(storage.allocator(), "main", "font", .{ .str = "TermoleMissingFont:pixelsize=16, Consolas:pixelsize=14" });
@@ -4350,6 +4932,58 @@ test "modified printable keys reach ConPTY through the window keyboard handler" 
         // sequence is expected. Any stray byte breaks the marker check.
         try task.send("!");
     }
+    try state.settings.bindings.set(state.storage.allocator(), "prompt-prev", "F11");
+    try state.settings.bindings.set(state.storage.allocator(), "prompt-next", "F12");
+    try state.settings.bindings.set(state.storage.allocator(), "noop", "F10");
+    for ([_]bool{ true, false }) |alternate| {
+        for (0..500) |_| {
+            if (try state.onAlternateScreen() == alternate) break;
+            c.Sleep(10);
+        } else {
+            std.debug.print("waiting for alternate={}, probe status={x}\n", .{ alternate, try task.wait(1000) });
+            return error.ScrollScreenTimeout;
+        }
+        for ([_]u32{ c.VK_PRIOR, c.VK_NEXT }, [_]c.LPARAM{ 0x01490001, 0x01510001 }) |vk, bits| {
+            const shift = Window.KeyState{ .shift = true };
+            try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYDOWN, .wParam = vk, .lParam = bits }, shift));
+            _ = try state.specialKeyWithState(.{ .message = c.WM_KEYUP, .wParam = vk, .lParam = bits | 0xc0000000 }, shift);
+        }
+        if (alternate) {
+            try state.settings.bindings.set(state.storage.allocator(), "pipe-scrollback", "[unused] F9");
+            try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYDOWN, .wParam = c.VK_F9 }, .{}));
+            _ = try state.specialKeyWithState(.{ .message = c.WM_KEYUP, .wParam = c.VK_F9 }, .{});
+        }
+        // F10 stays consumed on both screens, even between forwarded keys.
+        for ([_]u32{ c.VK_F11, c.VK_F10, c.VK_F12 }) |vk| {
+            try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYDOWN, .wParam = vk }, .{}));
+            _ = try state.specialKeyWithState(.{ .message = c.WM_KEYUP, .wParam = vk }, .{});
+        }
+        try task.send("!");
+    }
+    // Invalid, cancelled and empty entries must leave no bytes between the
+    // two valid code points. Include key releases to catch input leakage.
+    for ([_]struct { keys: []const u8, ctrl_last: bool = false }{
+        .{ .keys = "000041F\r" }, // Ignore the seventh digit.
+        .{ .keys = "41\x1b" },
+        .{ .keys = "41Q" },
+        .{ .keys = "41C", .ctrl_last = true },
+        .{ .keys = "41D", .ctrl_last = true },
+        .{ .keys = "41G", .ctrl_last = true },
+        .{ .keys = "\r" },
+        .{ .keys = "D800\r" },
+        .{ .keys = "110000 " },
+        .{ .keys = "4E2F\x08D " },
+    }) |entry| {
+        try pressWindowBinding(&state, "Control+Shift+u");
+        try std.testing.expect(state.unicode_input != null);
+        for (entry.keys, 0..) |key, i| {
+            const mods = Window.KeyState{ .ctrl = entry.ctrl_last and i + 1 == entry.keys.len };
+            try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYDOWN, .wParam = key }, mods));
+            try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYUP, .wParam = key }, mods));
+        }
+        try std.testing.expect(state.unicode_input == null);
+    }
+    try task.send("!");
     try std.testing.expectEqual(@as(u32, 42), try task.wait(5000));
 }
 
@@ -4365,7 +4999,11 @@ test "offscreen Direct2D cursor blink restarts on output only" {
     try exerciseWindowTimers(.cursor);
 }
 
-fn exerciseWindowTimers(which: enum { blink, search, cursor }) !void {
+test "offscreen Direct2D restores the application cursor after Win32 focus changes" {
+    try exerciseWindowTimers(.focus);
+}
+
+fn exerciseWindowTimers(which: enum { blink, search, cursor, focus }) !void {
     try register();
     defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
     const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole blink test"), c.WS_POPUP, 0, 0, 240, 126, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
@@ -4385,6 +5023,32 @@ fn exerciseWindowTimers(which: enum { blink, search, cursor }) !void {
     state.renderer = try Renderer.init(Metrics.scaled(96, .{}, state.settings.font_px), state.settings.family);
     defer state.renderer.deinit();
     defer state.updateBlink(0, false, false);
+    if (which == .focus) {
+        try state.renderer.createTarget(hwnd, 240, 126, c.D3D_DRIVER_TYPE_WARP);
+        state.settings.blink_rate = 10000;
+        state.terminal.write("\x1b[5 q");
+        const m = state.renderer.metrics;
+        for ([_]?[]const u8{ null, "unchanged", "hollow", "none" }) |style| {
+            if (style) |value| {
+                try state.settings.set(state.storage.allocator(), "cursor", "unfocused-style", .{ .str = value });
+            } else try std.testing.expect(state.settings.unfocused_style == .hollow);
+            for ([_]bool{ true, false, true }) |focused| {
+                _ = c.SetFocus(if (focused) hwnd else null);
+                try std.testing.expectEqual(focused, c.GetFocus() == hwnd);
+                try state.paint();
+                try std.testing.expectEqual(@as(u32, if (focused) 10000 else 0), state.blink_interval);
+                const frame = try readWarpFrame(&state.renderer);
+                defer std.testing.allocator.free(frame.pixels);
+                const format = state.renderer.surface_format;
+                const center = readFrameRgb(frame.pixels.ptr, frame.pitch, format, m.left + m.width / 2, m.top + m.height / 2);
+                const left = readFrameRgb(frame.pixels.ptr, frame.pitch, format, m.left, m.top + m.height / 2);
+                const top = readFrameRgb(frame.pixels.ptr, frame.pitch, format, m.left + m.width / 2, m.top);
+                try std.testing.expectEqual(focused or state.settings.unfocused_style != .none, !std.meta.eql(left, center));
+                try std.testing.expectEqual(!focused and state.settings.unfocused_style == .hollow, !std.meta.eql(top, center));
+            }
+        }
+        return;
+    }
     if (which == .cursor) {
         _ = c.SetFocus(hwnd);
         try std.testing.expect(c.GetFocus() == hwnd);
@@ -4511,11 +5175,13 @@ test "configured weight, per-face antialiasing and color emoji reach the window"
         try r.draw(hwnd, &.{glyph}, &.{}, null, &cfg, .{}, false);
         var ink = try GammaInk.init(&r);
         defer ink.deinit();
-        _ = try ink.glyph(&r, glyph.text, r.formatFor(glyph.text, 0), glyph.fg, glyph.bg, .{});
+        _ = try ink.glyph(&r, glyph.text, r.faceFor(glyph.text, 0), glyph.fg, glyph.bg, .{});
         const y = ink.height / 3;
+        const weight = try PixelCapture.matching(hwnd, 2, 2, 0);
+        defer weight.deinit();
         for (0..r.metrics.width) |x| {
             const level = ink.pixels[y * ink.width + x][0];
-            try expectPixel(hwnd, @intCast(12 + x), @intCast(12 + y), @as(u32, level) * 0x010101);
+            try std.testing.expectEqual(@as(u32, level) * 0x010101, weight.pixel(@intCast(12 + x), @intCast(12 + y)));
             coverage[i] += level;
         }
     }
@@ -4549,13 +5215,14 @@ test "configured weight, per-face antialiasing and color emoji reach the window"
             try r.draw(hwnd, &.{}, &.{ .background = .{ .r = 255, .g = 0, .b = 0 } }, null, &cfg, .{}, false);
             try expectFrame(hwnd, 0xff);
             try r.draw(hwnd, &.{ glyph, smooth, emoji, system_emoji }, &.{}, null, &cfg, .{}, false);
-            try expectFrame(hwnd, 0);
+            const glyphs = try PixelCapture.matching(hwnd, 50, 50, 0);
+            defer glyphs.deinit();
             const y = 12 + r.metrics.height / 3;
             var solid = false;
             var partial = false;
             for (0..r.metrics.width) |x| {
-                const a = try sampleFrame(hwnd, @intCast(12 + x), y);
-                const b = try sampleFrame(hwnd, @intCast(12 + 2 * r.metrics.width + x), y);
+                const a = glyphs.pixel(@intCast(12 + x), y);
+                const b = glyphs.pixel(@intCast(12 + 2 * r.metrics.width + x), y);
                 try std.testing.expect(a == 0 or a == 0xffffff);
                 solid = solid or a == 0xffffff;
                 partial = partial or (b != 0 and b != 0xffffff);
@@ -4566,7 +5233,7 @@ test "configured weight, per-face antialiasing and color emoji reach the window"
             for ([_]u16{ emoji.x, system_emoji.x }) |col| {
                 var yellow: usize = 0;
                 for (0..2 * r.metrics.width) |x| {
-                    const rgb = try sampleFrame(hwnd, @intCast(12 + col * r.metrics.width + x), 12 + r.metrics.height / 2);
+                    const rgb = glyphs.pixel(@intCast(12 + col * r.metrics.width + x), 12 + r.metrics.height / 2);
                     if (rgb & 255 > 180 and (rgb >> 8) & 255 > 100 and rgb >> 16 < 100) yellow += 1;
                 }
                 try std.testing.expect(yellow >= 4);
@@ -4578,13 +5245,14 @@ test "configured weight, per-face antialiasing and color emoji reach the window"
             plain.x = 3;
             plain.text = wide("❤︎");
             try r.draw(hwnd, &.{ heart, plain }, &.{ .background = .{ .r = 0, .g = 0, .b = 255 } }, null, &cfg, .{}, false);
-            try expectPixel(hwnd, 2, 2, 0xff0000);
+            const hearts = try PixelCapture.matching(hwnd, 2, 2, 0xff0000);
+            defer hearts.deinit();
             var reds: usize = 0;
             var whites: usize = 0;
             for (0..2 * r.metrics.width) |x| {
                 const mid = 12 + r.metrics.height / 2;
-                const color = try sampleFrame(hwnd, @intCast(12 + x), mid);
-                const mono = try sampleFrame(hwnd, @intCast(12 + 3 * r.metrics.width + x), mid);
+                const color = hearts.pixel(@intCast(12 + x), mid);
+                const mono = hearts.pixel(@intCast(12 + 3 * r.metrics.width + x), mid);
                 if (color & 255 > 160 and (color >> 8) & 255 < 120 and color >> 16 < 120) reds += 1;
                 if (mono == 0xffffff) whites += 1;
             }
@@ -4638,6 +5306,51 @@ fn readWarpFrame(r: *Renderer) !struct { pixels: []u8, pitch: usize } {
     defer ctx.*.lpVtbl.*.Unmap.?(ctx, @ptrCast(staging), 0);
     const bytes: [*]const u8 = @ptrCast(mapped.pData.?);
     return .{ .pixels = try std.testing.allocator.dupe(u8, bytes[0 .. @as(usize, mapped.RowPitch) * info.Height]), .pitch = mapped.RowPitch };
+}
+
+test "offscreen Direct2D cursor thickness and underline position follow font metrics" {
+    try register();
+    defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
+    const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole cursor metrics"), c.WS_POPUP, 0, 0, 160, 84, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
+    defer _ = c.DestroyWindow(hwnd);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = Config{ .surface_bit_depth = .@"8-bit" };
+    try cfg.set(a, "main", "font", .{ .str = "Consolas:pixelsize=16" });
+    try cfg.set(a, "main", "line-height", .{ .str = "40px" });
+    try cfg.set(a, "main", "underline-offset", .{ .str = "1px" });
+    var defaults = try Renderer.initConfigured(Metrics.fromDpi(96, 96, .{}, &cfg), &cfg);
+    const font_line: usize = @intFromFloat(defaults.placement.underline_height);
+    defaults.deinit();
+    try cfg.set(a, "main", "underline-thickness", .{ .str = "6px" });
+    var r = try Renderer.initConfigured(Metrics.fromDpi(96, 96, .{}, &cfg), &cfg);
+    defer r.deinit();
+    try r.createTarget(hwnd, 160, 84, c.D3D_DRIVER_TYPE_WARP);
+    try std.testing.expectEqual(6, r.placement.underline_height);
+    const m = r.metrics;
+    const baseline: usize = @intFromFloat(r.placement.baseline);
+    for ([_]struct { grid.CursorStyle, ?[]const u8, usize }{
+        .{ .underline, null, font_line },
+        .{ .underline, "3px", 3 },
+        .{ .underline, "20px", 20 },
+        .{ .beam, "3px", 3 },
+    }) |case| {
+        const beam = case[0] == .beam;
+        if (case[1]) |size| try cfg.set(a, "cursor", if (beam) "beam-thickness" else "underline-thickness", .{ .str = size });
+        const view = grid.Grid{ .cursor_style = case[0], .cursor_color = .{ .r = 255, .g = 255, .b = 255 } };
+        try r.draw(hwnd, &.{}, &view, .{ .x = 0, .y = 0 }, &cfg, .{}, false);
+        const frame = try readWarpFrame(&r);
+        defer std.testing.allocator.free(frame.pixels);
+        const start = @min(baseline + 1 + case[2], m.height - case[2]);
+        for (0..m.height) |y| {
+            for (0..m.width) |x| {
+                const pixel = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, m.left + x, m.top + y);
+                const lit = if (beam) x < case[2] else y >= start and y < start + case[2];
+                try std.testing.expectEqual(lit, pixel.r == 255);
+            }
+        }
+    }
 }
 
 test "offscreen Direct2D short rows contain decorations and cursor through partial erasure" {
@@ -4766,6 +5479,49 @@ test "offscreen Direct2D scRGB white glyph coverage is independent of black back
         }
     }
     try std.testing.expect(edges != 0);
+}
+
+test "offscreen Direct2D linear blending lightens glyph edges on both backgrounds" {
+    try register();
+    defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
+    const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole gamma readback"), c.WS_POPUP, 0, 0, 240, 96, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
+    defer _ = c.DestroyWindow(hwnd);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = Config{ .surface_bit_depth = .@"8-bit" };
+    try cfg.set(arena.allocator(), "main", "font", .{ .str = "Consolas:pixelsize=32" });
+    var r = try Renderer.initConfigured(Metrics.fromDpi(96, 96, .{}, &cfg), &cfg);
+    defer r.deinit();
+    try r.createTarget(hwnd, 240, 96, c.D3D_DRIVER_TYPE_WARP);
+    const white = grid.Rgb{ .r = 255, .g = 255, .b = 255 };
+    const glyphs = [_]grid.Glyph{
+        .{ .x = 0, .y = 0, .text = wide("A"), .fg = white, .bg = .{}, .bold = false, .italic = false, .strike = false },
+        .{ .x = 2, .y = 0, .text = wide("A"), .fg = .{}, .bg = white, .bold = false, .italic = false, .strike = false },
+    };
+    try r.draw(hwnd, &glyphs, &.{}, null, &cfg, .{}, false);
+    const base = try readWarpFrame(&r);
+    defer std.testing.allocator.free(base.pixels);
+    cfg.gamma_correct = true;
+    try r.draw(hwnd, &glyphs, &.{}, null, &cfg, .{}, false);
+    const linear = try readWarpFrame(&r);
+    defer std.testing.allocator.free(linear.pixels);
+    const m = r.metrics;
+    for (glyphs) |glyph| {
+        var before: usize = 0;
+        var after: usize = 0;
+        var edges: usize = 0;
+        for (0..m.height) |row| for (0..m.width) |col| {
+            const x = m.left + glyph.x * m.width + col;
+            const y = m.top + row;
+            const old = readFrameRgb(base.pixels.ptr, base.pitch, r.surface_format, x, y).g;
+            const new = readFrameRgb(linear.pixels.ptr, linear.pitch, r.surface_format, x, y).g;
+            if (old == 0 or old == 255) continue;
+            before += old;
+            after += new;
+            edges += 1;
+        };
+        try std.testing.expect(edges > 0 and after > before);
+    }
 }
 
 test "offscreen Direct2D font weight and system emoji fallback reach WARP pixels" {
@@ -5203,6 +5959,18 @@ test "offscreen Direct2D forced DXGI resize failure releases damage state and su
 }
 
 test "DXGI presentation and resize recover through a software target" {
+    try exercisePresentationRecovery(c.D3D_DRIVER_TYPE_WARP);
+}
+
+test "hardware DXGI resize failure retains window pixels through software recovery" {
+    exercisePresentationRecovery(c.D3D_DRIVER_TYPE_HARDWARE) catch |err| switch (err) {
+        error.CreateSwapChain => return error.SkipZigTest,
+        else => return err,
+    };
+}
+
+fn exercisePresentationRecovery(driver: c.D3D_DRIVER_TYPE) !void {
+    try @import("desktop_state").requireVisible();
     const previous = c.SetThreadDpiAwarenessContext(c.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) orelse return error.DpiAwareness;
     defer _ = c.SetThreadDpiAwarenessContext(previous);
     try register();
@@ -5214,7 +5982,7 @@ test "DXGI presentation and resize recover through a software target" {
     var renderer = try Renderer.init(Metrics.scaled(96, .{}, cfg.font_px), cfg.family);
     defer renderer.deinit();
     const view = grid.Grid{ .background = .{ .r = 16, .g = 32, .b = 64 } };
-    try renderer.createChain(hwnd, 160, 84, c.D3D_DRIVER_TYPE_WARP);
+    try renderer.createChain(hwnd, 160, 84, driver);
     const chain = renderer.chain;
     try renderer.draw(hwnd, &.{}, &view, null, &cfg, .{}, false);
     try expectFrame(hwnd, 0x402010);
@@ -5260,7 +6028,7 @@ const Links = struct {
     const Action = enum { launch, copy, persistent };
     show_uri: bool = false,
     launcher: ?[]const u8 = null,
-    alphabet: []const u8 = undefined,
+    alphabet: []const u16 = undefined,
     arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(allocator),
     action: Action,
     cells: []const grid.Glyph = &.{},
@@ -5314,7 +6082,7 @@ const Links = struct {
     fn collect(self: *Links, terminal: Terminal, view: *grid.Grid, cfg: *const Config, rule: ?Regex.Rule) !void {
         const a = self.arena.allocator();
         const letters = cfg.url_letters;
-        self.alphabet = try a.dupe(u8, letters);
+        self.alphabet = try a.dupe(u16, letters);
         try terminal.beginFrame(view);
         const cells = try view.finish(a);
         self.cells = cells;
@@ -5915,11 +6683,12 @@ const Window = struct {
         if (c.IsZoomed(self.hwnd) != 0) _ = c.ShowWindow(self.hwnd, c.SW_RESTORE);
         errdefer _ = c.SetWindowPlacement(self.hwnd, &saved);
         const borderless = (style & ~(frame | @as(u32, c.WS_MAXIMIZE))) | popup;
-        if (c.SetWindowLongW(self.hwnd, c.GWL_STYLE, @bitCast(borderless)) == 0) return error.WindowStyle;
-        errdefer _ = c.SetWindowLongW(self.hwnd, c.GWL_STYLE, @bitCast(style));
-        // SetWindowPos can synchronously dispatch WM_SIZE.
+        // Changing the style can dispatch WM_SIZE before SetWindowPos.
+        // Keep syncFrame from reinstating the windowed frame mid-transition.
         self.saved_placement = saved;
         errdefer self.saved_placement = null;
+        if (c.SetWindowLongW(self.hwnd, c.GWL_STYLE, @bitCast(borderless)) == 0) return error.WindowStyle;
+        errdefer _ = c.SetWindowLongW(self.hwnd, c.GWL_STYLE, @bitCast(style));
         if (c.SetWindowPos(self.hwnd, null, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags) == 0)
             return error.WindowGeometry;
     }
@@ -6719,6 +7488,16 @@ const Window = struct {
             return true;
         }
         if (!Terminal.isWebLink(uri)) return error.UnsupportedLink;
+        if (self.settings.url_launch) |template| {
+            var temp = std.heap.ArenaAllocator.init(allocator);
+            defer temp.deinit();
+            const a = temp.allocator();
+            const line = try Regex.urlCommand(a, template, uri);
+            const prompt = try std.unicode.utf8ToUtf16LeAllocZ(a, line);
+            if (self.confirm(prompt.ptr, wide("Termole — Open URL with this command?"), c.MB_ICONQUESTION))
+                try self.pipes.start(line, &.{}, null, self.settings.environment);
+            return true;
+        }
         const target = try std.unicode.utf8ToUtf16LeAllocZ(allocator, uri);
         defer allocator.free(target);
         if (self.confirm(target.ptr, wide("Termole — Open this URL?"), c.MB_ICONQUESTION)) {
@@ -6967,6 +7746,12 @@ const Window = struct {
         if (report) self.notificationReply(&self.notification_content, clicked);
         self.notification_content = .{};
         _ = c.KillTimer(self.hwnd, 3);
+        // Deleting the tray icon alone can leave its banner on screen.
+        // Withdraw it with an empty szInfo while the icon ID is still valid.
+        if (!clicked) {
+            icon.uFlags = c.NIF_INFO;
+            _ = c.Shell_NotifyIconW(c.NIM_MODIFY, &icon);
+        }
         _ = c.Shell_NotifyIconW(c.NIM_DELETE, &icon);
         self.releaseCustomIcon();
     }
@@ -7160,7 +7945,7 @@ const Window = struct {
             .icon = icon,
         };
         const line = try values.command(a, command, self.settings.notification_action);
-        self.helper = try @import("session").External.spawn(line, self.settings.working_directory, null, false, self.settings.environment);
+        self.helper = try @import("session").External.spawn(line, self.settings.working_directory, null, false, .{ .base = self.settings.client_environment, .overrides = self.settings.environment });
         self.notification_content = message;
         const delay = message.timeout_ms orelse 30000;
         self.notification_deadline = if (delay == 0) 0 else c.GetTickCount64() + delay;
@@ -7478,6 +8263,10 @@ const Window = struct {
     }
 
     fn linkKey(self: *Window, chord: @import("bindings.zig").Chord) !void {
+        return self.linkInput(chord, null, false);
+    }
+
+    fn linkInput(self: *Window, chord: @import("bindings.zig").Chord, scalar: ?u21, altgr: bool) !void {
         const key = chord.vk;
         const mode = &self.links.?;
         defer if (self.hwnd != null) {
@@ -7493,13 +8282,26 @@ const Window = struct {
             }
             return;
         }
-        if (chord.ctrl or chord.alt or chord.super) return;
+        if (chord.super or (!altgr and (chord.ctrl or chord.alt))) return;
         if (key == c.VK_BACK) {
             mode.used -|= 1;
             return;
         }
-        const letter = if (key >= c.VK_NUMPAD0 and key <= c.VK_NUMPAD9) key - @as(u8, c.VK_NUMPAD0) + '0' else key;
-        if (std.mem.indexOfScalar(u8, mode.alphabet, letter) == null) return;
+        const letter: u16 = blk: {
+            if (scalar) |cp| {
+                if (Config.labelUnit(cp)) |unit| {
+                    if (std.mem.indexOfScalar(u16, mode.alphabet, unit) != null) break :blk unit;
+                }
+            }
+            // Keep the original A-Z and digit shortcuts on other layouts.
+            // Never interpret an arbitrary virtual key number as punctuation.
+            if (altgr) return;
+            const ascii = if (key >= c.VK_NUMPAD0 and key <= c.VK_NUMPAD9)
+                key - @as(u8, c.VK_NUMPAD0) + '0'
+            else if ((key >= 'A' and key <= 'Z') or (key >= '0' and key <= '9')) key else return;
+            if (std.mem.indexOfScalar(u16, mode.alphabet, ascii) == null) return;
+            break :blk ascii;
+        };
         mode.prefix[mode.used] = letter;
         for (mode.items.items) |item| {
             if (!std.mem.startsWith(u16, item.label, mode.prefix[0 .. mode.used + 1])) continue;
@@ -8022,6 +8824,12 @@ const Window = struct {
     }
 
     // null lets keypad keys retry with their ordinary navigation binding.
+    fn onAlternateScreen(self: *Window) !bool {
+        c.AcquireSRWLockExclusive(&self.lock);
+        defer c.ReleaseSRWLockExclusive(&self.lock);
+        return self.terminal.isAlternate();
+    }
+
     fn dispatchChord(self: *Window, chord: @import("bindings.zig").Chord) !?bool {
         if (self.search != null) {
             if (self.settings.search_bindings.lookup(chord)) |op| {
@@ -8039,6 +8847,24 @@ const Window = struct {
         const mapped = if (chord.keypad or chord.super or chord.command != .none) self.settings.bindings.assigned(chord) else self.settings.bindings.lookup(chord.vk, chord.ctrl, chord.shift, chord.alt);
         const binding = mapped orelse return null;
         if (self.search != null and self.settings.search_bindings.replaces(binding)) return false;
+        // Fall through to the terminal key encoder for alternate-screen TUIs.
+        if (self.search == null) {
+            switch (binding) {
+                .@"scrollback-up-page",
+                .@"scrollback-down-page",
+                .@"scrollback-up-half-page",
+                .@"scrollback-down-half-page",
+                .@"scrollback-up-line",
+                .@"scrollback-down-line",
+                .@"scrollback-home",
+                .@"scrollback-end",
+                .@"prompt-prev",
+                .@"prompt-next",
+                .@"pipe-scrollback",
+                => if (try self.onAlternateScreen()) return null,
+                else => {},
+            }
+        }
         if (binding == .@"reload-config" and !self.source.reloadable()) return false;
         self.performTarget(binding, self.settings.bindings.commandFor(binding, chord)) catch |err| self.logError("{s} failed ({s})", .{ @tagName(binding), @errorName(err) });
         return true;
@@ -8120,7 +8946,8 @@ const Window = struct {
             }
             // Windows represents AltGr as Ctrl + right Alt. Let TranslateMessage
             // handle printable combinations before Ctrl+Alt shortcuts see them.
-            if (mods.ctrl and input_state.right_alt and Keyboard.printable(vk) != null) return false;
+            const altgr = mods.ctrl and input_state.right_alt;
+            if (self.links == null and altgr and Keyboard.printable(vk) != null) return false;
             if (!up and !self.composing) {
                 if (self.unicode_input) |*mode| {
                     defer _ = c.InvalidateRect(self.hwnd, null, 0);
@@ -8139,7 +8966,18 @@ const Window = struct {
                 }
                 if (self.links != null) {
                     self.consumed[index] = true;
-                    if (msg.lParam & (1 << 30) == 0) self.linkKey(chord) catch |err|
+                    if (msg.lParam & (1 << 30) != 0) return true;
+                    var keys: [256]u8 = @splat(0);
+                    keys[c.VK_SHIFT] = if (mods.shift) 0x80 else 0;
+                    keys[c.VK_CAPITAL] = @intFromBool(mods.caps_lock);
+                    keys[c.VK_NUMLOCK] = @intFromBool(mods.num_lock);
+                    if (altgr) {
+                        keys[c.VK_CONTROL] = 0x80;
+                        keys[c.VK_MENU] = 0x80;
+                        keys[c.VK_RMENU] = 0x80;
+                    }
+                    const scalar = if (modifier) null else translateScalar(vk, scan, &keys);
+                    self.linkInput(chord, scalar, altgr) catch |err|
                         self.logError("hint action failed ({s})", .{@errorName(err)});
                     return true;
                 }
@@ -8485,7 +9323,7 @@ test "only active notification clicks request activation" {
 }
 
 test "URL labels filter without ambiguous prefixes at alphabet boundaries" {
-    for ([_][]const u8{ "ZX", "ABC", "ASDFJKL", "09A" }) |letters| {
+    for ([_][]const u16{ wide("ZX"), wide("ABC"), wide("ASDFJKL"), wide("09A"), wide("äé!"), wide("中Ä") }) |letters| {
         const square = letters.len * letters.len;
         for ([_]usize{ 0, 1, letters.len, letters.len + 1, square - 1, square, square + 1, 129 }) |count| {
             var mode = Links{ .action = .copy, .alphabet = letters, .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
@@ -8505,6 +9343,126 @@ test "URL labels filter without ambiguous prefixes at alphabet boundaries" {
                 }
             }
         }
+    }
+}
+
+test "URL labels and named regex copy only paste with Shift on the final key" {
+    try register();
+    defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
+    const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole hint input"), c.WS_POPUP, 0, 0, 480, 240, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
+    defer _ = c.DestroyWindow(hwnd);
+    const a = std.testing.allocator;
+    var block: c.HGLOBAL = null;
+    defer if (block) |handle| {
+        _ = c.GlobalFree(handle);
+    };
+    var state = Window{
+        .hwnd = hwnd,
+        .source = .{ .io = std.testing.io, .path = null },
+        .terminal = try Terminal.init(40, 4),
+        .clipboard = .{ .owner = null, .test_block = &block },
+        .renderer = undefined,
+        .settings = .{},
+        .storage = std.heap.ArenaAllocator.init(a),
+    };
+    defer state.terminal.deinit();
+    defer state.storage.deinit();
+    state.view = try grid.Grid.init();
+    defer state.view.deinit();
+    defer state.endLinks();
+    var task = try Session.start(a, ".\\hosted-test.exe --hint-paste-probe", 40, 4, &state);
+    defer task.close();
+    state.task = &task;
+    for (0..500) |_| {
+        c.AcquireSRWLockExclusive(&state.lock);
+        const ready = state.terminal.pointerShape() == .hand;
+        c.ReleaseSRWLockExclusive(&state.lock);
+        if (ready) break;
+        c.Sleep(10);
+    } else return error.HintProbeTimeout;
+    state.write("\x1b[?2004hhttps://a.org\r\nhttps://b.org\r\nhttps://c.org");
+    for ([_]bool{ false, true }) |named| {
+        for ([_]struct { letters: []const u16, shift: bool, enabled: bool }{
+            .{ .letters = wide("AB"), .shift = true, .enabled = true },
+            .{ .letters = wide("AB"), .shift = true, .enabled = false },
+            .{ .letters = wide("AB"), .shift = false, .enabled = true },
+            .{ .letters = wide("09"), .shift = false, .enabled = true },
+            .{ .letters = wide("A;"), .shift = false, .enabled = true },
+        }) |case| {
+            try state.clipboard.write(a, "old");
+            state.settings.url_letters = case.letters;
+            state.settings.uppercase_insert = case.enabled;
+            if (named) try state.startHints(.copy, .{ .name = "link", .pattern = "(https://[abc][.]org)" }) else try state.startLinks(.copy);
+            try std.testing.expect(state.links != null);
+            try std.testing.expectEqualSlices(u16, case.letters, state.links.?.items.items[0].label);
+            // Shift on the prefix must neither enable nor suppress insertion.
+            try state.linkInput(.{ .vk = @intCast(case.letters[0]), .shift = !case.shift }, case.letters[0], false);
+            try std.testing.expectEqual(1, state.links.?.used);
+            const letter = case.letters[1];
+            try state.linkInput(.{ .vk = if (letter == ';') c.VK_OEM_1 else @intCast(letter), .shift = case.shift }, letter, false);
+            try std.testing.expect(state.links == null);
+            const copied = try state.clipboard.read(a);
+            defer a.free(copied);
+            try std.testing.expectEqualStrings("https://a.org", copied);
+            try task.send("!");
+        }
+    }
+    try checkClipboardKeys(&state);
+    try std.testing.expectEqual(@as(u32, 42), try task.wait(5000));
+}
+
+fn checkClipboardKeys(state: *Window) !void {
+    const a = state.storage.allocator();
+    state.primary_text = try allocator.dupe(u8, "primary");
+    defer if (state.primary_text) |text| allocator.free(text);
+    try state.clipboard.write(a, "original");
+    try pressWindowBinding(state, "Control+Shift+c");
+    try std.testing.expectEqualStrings("original", try state.clipboard.read(a));
+    {
+        c.AcquireSRWLockExclusive(&state.lock);
+        defer c.ReleaseSRWLockExclusive(&state.lock);
+        try state.terminal.select(.{ .x = 8, .y = 0 }, .{ .x = 12, .y = 0 });
+    }
+    try pressWindowBinding(state, "Control+Shift+c");
+    try std.testing.expectEqualStrings("a.org", try state.clipboard.read(a));
+    try std.testing.expectEqualStrings("primary", state.primary_text.?);
+    try pressWindowBinding(state, "Control+Shift+v");
+    try pressWindowBinding(state, "Shift+Insert");
+    try state.settings.bindings.set(a, "primary-paste", "F9");
+    try state.settings.bindings.set(a, "clipboard-paste", "Shift+Insert");
+    try state.settings.bindings.validate();
+    state.write("\x1b[?2004l");
+    try pressWindowBinding(state, "Shift+Insert");
+    try pressWindowBinding(state, "F9");
+}
+
+test "URL labels route named regex copy bindings to distinct captures" {
+    try isolatedInputTest(exerciseWindowInput, .{.regex_keys});
+}
+
+fn exerciseRegexKeys(state: *Window) !void {
+    const a = state.storage.allocator();
+    state.view = try grid.Grid.init();
+    defer state.view.deinit();
+    defer state.endLinks();
+    state.settings.url_letters = wide("12");
+    try state.settings.rules.set(a, "issue", "regex", "id:([A-Z]+-[0-9]+)");
+    try state.settings.rules.set(a, "hash", "regex", "rev:([0-9a-f]+)");
+    try state.settings.bindings.setMany(a, "regex-copy", &.{ "[issue] F6 F7", "[hash] F8" });
+    try state.settings.bindings.validate();
+    state.terminal.write("id:AB-42 rev:dead\r\nid:XY-7 rev:cafe");
+    for ([_]struct { []const u8, u8, []const u8 }{
+        .{ "F6", '1', "XY-7" },
+        .{ "F8", '2', "dead" },
+        .{ "F7", '2', "AB-42" },
+        .{ "F8", '1', "cafe" },
+    }) |case| {
+        try pressWindowBinding(state, case[0]);
+        try std.testing.expect(state.links != null);
+        try std.testing.expectEqual(2, state.links.?.items.items.len);
+        try state.linkKey(.{ .vk = case[1] });
+        try std.testing.expect(state.links == null);
+        try std.testing.expectEqualStrings(case[2], try state.clipboard.read(a));
     }
 }
 
@@ -8569,7 +9527,7 @@ test "URL labels filter and copy from the frozen viewport" {
     try std.testing.expectEqual(8, state.links.?.items.items[0].end.?.x);
     state.endLinks();
     state.terminal.write("\x1bc");
-    state.settings.url_letters = "09";
+    state.settings.url_letters = wide("09");
     state.terminal.write("https://a.org\r\nhttps://b.org\r\nhttps://c.org");
     try state.startLinks(.copy);
     try state.linkKey(.{ .vk = '0' });
@@ -8577,13 +9535,29 @@ test "URL labels filter and copy from the frozen viewport" {
     try state.linkKey(.{ .vk = c.VK_BACK });
     try std.testing.expectEqual(0, state.links.?.used);
     state.endLinks();
+    state.settings.url_letters = wide("äé");
+    try state.startLinks(.copy);
+    state.settings.url_letters = wide("09");
+    try state.linkInput(.{ .vk = 'A' }, 'ä', false);
+    try std.testing.expectEqual(1, state.links.?.used);
+    try state.linkInput(.{ .vk = 'E', .ctrl = true }, 'é', false);
+    try state.linkInput(.{ .vk = c.VK_F6 }, null, false);
+    try std.testing.expectEqual(1, state.links.?.used);
+    try state.linkInput(.{ .vk = 'E', .ctrl = true, .alt = true }, 'é', true);
+    try std.testing.expect(state.links == null);
+    const chosen = try state.clipboard.read(a);
+    defer a.free(chosen);
+    try std.testing.expectEqualStrings("https://a.org", chosen);
+    try state.startLinks(.copy);
+    try std.testing.expectEqualSlices(u16, wide("09"), state.links.?.alphabet);
+    state.endLinks();
     state.terminal.write("\x1bc");
     for (state.settings.url_letters) |_| state.terminal.write("https://example.org/?to=https://a\r\n");
     state.terminal.write("\x1b]8;;https://example.org/real\x07label\x1b]8;;\x07");
     try state.startLinks(.copy);
     try std.testing.expectEqual(3, state.links.?.items.items.len);
     try std.testing.expect(state.links.?.cells[0].detected_url);
-    state.settings.url_letters = "AB";
+    state.settings.url_letters = wide("AB");
     try state.linkKey(.{ .vk = '0', .ctrl = true });
     try state.linkKey(.{ .vk = 'T' });
     try std.testing.expect(state.links.?.show_uri);
@@ -8596,6 +9570,90 @@ test "URL labels filter and copy from the frozen viewport" {
     const target = try state.clipboard.read(a);
     defer a.free(target);
     try std.testing.expectEqualStrings("https://example.org/real", target);
+    state.terminal.write("\x1b[2J\x1b[H:a:bc");
+    const anchored = "^:([[.a.]-[.c.]]+)";
+    for ([_]bool{ false, true }) |url| {
+        if (url) {
+            state.settings.url_regex = anchored;
+            try state.startLinks(.copy);
+        } else try state.startHints(.copy, .{ .name = "letters", .pattern = anchored });
+        const hits = state.links.?.items.items;
+        try std.testing.expectEqual(2, hits.len);
+        try std.testing.expectEqual(1, hits[0].x);
+        try std.testing.expectEqual(3, hits[1].x);
+        try std.testing.expectEqualStrings("a", hits[0].uri);
+        try std.testing.expectEqualStrings("bc", hits[1].uri);
+        state.endLinks();
+        state.settings.url_regex = null;
+    }
+    state.terminal.write("\x1b[2J\x1b[Hb:aa:b:cc");
+    for ([_]bool{ false, true }) |url| {
+        const paired = "(([a-c])|b)\\2";
+        if (url) {
+            state.settings.url_regex = paired;
+            try state.startLinks(.copy);
+        } else try state.startHints(.copy, .{ .name = "paired", .pattern = paired });
+        const hits = state.links.?.items.items;
+        try std.testing.expectEqual(2, hits.len);
+        try std.testing.expectEqual(2, hits[0].x);
+        try std.testing.expectEqual(7, hits[1].x);
+        try std.testing.expectEqualStrings("a", hits[0].uri);
+        try std.testing.expectEqualStrings("c", hits[1].uri);
+        state.endLinks();
+        state.settings.url_regex = null;
+    }
+    // A final empty capture consumes the first match but creates no label.
+    state.terminal.write("\x1b[2J\x1b[Ha:aa");
+    for ([_]bool{ false, true }) |url| {
+        const nested = "((a?)?){0,2}";
+        if (url) {
+            state.settings.url_regex = nested;
+            try state.startLinks(.copy);
+        } else try state.startHints(.copy, .{ .name = "nested", .pattern = nested });
+        const hits = state.links.?.items.items;
+        try std.testing.expectEqual(1, hits.len);
+        try std.testing.expectEqual(3, hits[0].x);
+        try std.testing.expectEqualStrings("a", hits[0].uri);
+        state.endLinks();
+        state.settings.url_regex = null;
+    }
+    state.terminal.write("\x1b[2J\x1b[Haa:aa");
+    for ([_]bool{ false, true }) |url| {
+        for ([_]struct { [:0]const u8, []const u8 }{
+            .{ "(a|aa)(a?)", "a" },
+            .{ "(a+?)(a*)", "aa" },
+            .{ "(|a)a*", "a" },
+        }) |case| {
+            if (url) {
+                state.settings.url_regex = case[0];
+                try state.startLinks(.copy);
+            } else try state.startHints(.copy, .{ .name = "tie", .pattern = case[0] });
+            const hits = state.links.?.items.items;
+            try std.testing.expectEqual(2, hits.len);
+            for (hits, [_]u16{ 0, 3 }) |hit, x| {
+                try std.testing.expectEqual(x, hit.x);
+                try std.testing.expectEqualStrings(case[1], hit.uri);
+            }
+            state.endLinks();
+            state.settings.url_regex = null;
+        }
+    }
+    state.terminal.write("\x1b[2J\x1b[Haaab:aaab");
+    for ([_]bool{ false, true }) |url| {
+        const repeated = "(a{1,3})(ab){,1}";
+        if (url) {
+            state.settings.url_regex = repeated;
+            try state.startLinks(.copy);
+        } else try state.startHints(.copy, .{ .name = "repeated", .pattern = repeated });
+        const hits = state.links.?.items.items;
+        try std.testing.expectEqual(2, hits.len);
+        for (hits, [_]u16{ 0, 5 }) |hit, x| {
+            try std.testing.expectEqual(x, hit.x);
+            try std.testing.expectEqualStrings("aa", hit.uri);
+        }
+        state.endLinks();
+        state.settings.url_regex = null;
+    }
     state.terminal.write("\x1b[2J\x1b[H中id:一二\x1b[2;37Hid:abcdef\r\nid:\r\nabc");
     try state.startHints(.copy, .{ .name = "id", .pattern = "id:([一二a-f]+)" });
     try std.testing.expectEqual(2, state.links.?.items.items.len);
@@ -8628,6 +9686,21 @@ test "URL labels filter and copy from the frozen viewport" {
     defer a.free(custom);
     try std.testing.expectEqualStrings("id:456", custom);
     try std.testing.expect(!try state.followLink(pos, false));
+
+    const path: [65537]u8 = @splat('a');
+    const long_target = "https://example.org/" ++ path ++ "/中文";
+    const open = "\x1b]8;id=group;" ++ long_target ++ "\x07";
+    state.settings.url_letters = wide("AB");
+    state.terminal.write("\x1bc" ++ open ++ "first\x1b]8;;\x07 gap\r\n" ++ open ++ "second\x1b]8;;\x07");
+    try state.startLinks(.launch);
+    try std.testing.expectEqual(1, state.links.?.items.items.len);
+    try std.testing.expectEqualStrings(long_target, state.links.?.items.items[0].uri);
+    state.endLinks();
+    try state.startLinks(.copy);
+    try state.linkKey(.{ .vk = 'A' });
+    const copied = try state.clipboard.read(a);
+    defer a.free(copied);
+    try std.testing.expectEqualStrings(long_target, copied);
 }
 
 test "OSC 52 keeps primary and isolated clipboard replies separate" {
@@ -8689,12 +9762,9 @@ test "OSC 52 keeps primary and isolated clipboard replies separate" {
     }
 }
 
-test "isolated delayed clipboard invalidates a pending grant during rendering" {
-    var flag: [2]u16 = undefined;
-    if (c.GetEnvironmentVariableW(wide("TERMOLE_ISOLATED_CLIPBOARD_TEST"), &flag, flag.len) != 1 or flag[0] != '1')
-        return error.SkipZigTest;
+pub fn testIsolatedClipboard() !void {
+    if (!@import("builtin").is_test) @compileError("test only");
     const original = c.GetProcessWindowStation() orelse return error.NoStation;
-    const old_desktop = c.GetThreadDesktop(c.GetCurrentThreadId()) orelse return error.NoDesktop;
     var buf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&buf, "TermoleTest-{d}-{d}\x00", .{ c.GetCurrentProcessId(), c.GetTickCount64() });
     const rights = c.WINSTA_CREATEDESKTOP | c.WINSTA_ACCESSCLIPBOARD | c.WINSTA_READATTRIBUTES | c.WINSTA_ACCESSGLOBALATOMS;
@@ -8710,10 +9780,26 @@ test "isolated delayed clipboard invalidates a pending grant during rendering" {
     defer _ = c.SetProcessWindowStation(original);
     const desktop = c.CreateDesktopW(wide("Test"), null, null, 0, c.GENERIC_ALL, null) orelse return error.CreateDesktop;
     defer _ = c.CloseDesktop(desktop);
-    if (c.SetThreadDesktop(desktop) == 0) return error.SetDesktop;
-    defer _ = c.SetThreadDesktop(old_desktop);
-    if (c.GetProcessWindowStation() != station or c.GetThreadDesktop(c.GetCurrentThreadId()) != desktop) return error.NotIsolated;
-    try checkDelayedClipboard(true);
+    // The test runner thread may already own USER objects. Attach a fresh
+    // thread before creating any windows and let thread exit detach it.
+    const Probe = struct {
+        fn run(target: c.HDESK, result: *anyerror!void) void {
+            if (c.SetThreadDesktop(target) == 0) {
+                result.* = error.SetDesktop;
+                return;
+            }
+            if (c.GetThreadDesktop(c.GetCurrentThreadId()) != target) {
+                result.* = error.NotIsolated;
+                return;
+            }
+            result.* = checkDelayedClipboard(true);
+        }
+    };
+    if (c.GetProcessWindowStation() != station) return error.NotIsolated;
+    var result: anyerror!void = error.NotIsolated;
+    const worker = try std.Thread.spawn(.{}, Probe.run, .{ desktop, &result });
+    worker.join();
+    return result;
 }
 
 test "OSC 52 delayed owner message invalidates a pending grant without publishing clipboard data" {
@@ -9022,7 +10108,12 @@ const Touch = struct {
             if (ours) cancel(state, hwnd);
             return ours;
         }
+        return contact(state, hwnd, msg, info);
+    }
+
+    fn contact(state: *Window, hwnd: c.HWND, msg: c.UINT, info: c.POINTER_INFO) bool {
         if (info.pointerType != c.PT_TOUCH) return false;
+        const id = info.pointerId;
         var point = info.ptPixelLocation;
         if (c.ScreenToClient(hwnd, &point) == 0) return true;
         if (msg == c.WM_POINTERDOWN) {
@@ -9031,7 +10122,7 @@ const Touch = struct {
             }
             return true;
         }
-        if (!ours) return true;
+        if (state.touch == null or state.touch.?.id != id) return true;
         const t = &state.touch.?;
         if (msg == c.WM_POINTERUP) {
             const ending = t.*;
@@ -9058,6 +10149,661 @@ const Touch = struct {
         return true;
     }
 };
+
+test "multi-button mouse capture copies to the configured targets on release in either direction" {
+    try isolatedInputTest(exerciseWindowInput, .{.targets});
+}
+
+test "multi-button mouse capture and search share configured word boundaries" {
+    try isolatedInputTest(exerciseWindowInput, .{.words});
+}
+
+test "multi-button mouse capture preserves quote, row and rectangle extension modes" {
+    try isolatedInputTest(exerciseWindowInput, .{.extend});
+}
+
+fn exerciseMouseExtension(state: *Window) !void {
+    const first = "pre 'aa bb' last";
+    const second = "next 'open";
+    state.terminal.write(first ++ "\r\n" ++ second);
+    const m = state.renderer.metrics;
+    const hwnd = state.hwnd;
+    const Gesture = struct {
+        button: enum { left, right } = .left,
+        count: u8 = 1,
+        ctrl: bool = false,
+        x: u16,
+        y: u16 = 0,
+        tip: ?Terminal.Cell = null,
+        expected: []const u8,
+    };
+    for ([_]Gesture{
+        .{ .count = 3, .x = 6, .expected = "aa bb" },
+        .{ .button = .right, .x = 13, .expected = "aa bb' last" },
+        .{ .button = .right, .ctrl = true, .x = 13, .expected = "aa bb' la" },
+        .{ .button = .right, .x = 12, .expected = "aa bb' l" },
+        .{ .count = 3, .x = 6, .tip = .{ .x = 1, .y = 0 }, .expected = "pre 'aa bb" },
+        .{ .count = 4, .x = 6, .expected = first },
+        .{ .button = .right, .x = 3, .y = 1, .expected = first ++ "\n" ++ second },
+        .{ .count = 3, .x = 7, .y = 1, .expected = second },
+        .{ .count = 4, .x = 7, .y = 1, .tip = .{ .x = 2, .y = 0 }, .expected = first ++ "\n" ++ second },
+        .{ .ctrl = true, .x = 0, .tip = .{ .x = 2, .y = 1 }, .expected = "pre\nnex" },
+        .{ .button = .right, .ctrl = true, .x = 6, .y = 1, .expected = "pre\nnex" },
+        .{ .button = .right, .x = 1, .y = 1, .expected = "pr\nne" },
+    }, 0..) |g, index| {
+        errdefer std.debug.print("mouse extension gesture {d}\n", .{index});
+        const start = Touch.packedPoint(.{ .x = m.left + g.x * m.width, .y = m.top + g.y * m.height });
+        const mods: c.WPARAM = if (g.ctrl) c.MK_CONTROL else 0;
+        const held = mods | @as(c.WPARAM, if (g.button == .left) c.MK_LBUTTON else c.MK_RBUTTON);
+        state.clicks.count = 0;
+        for (0..g.count) |i| {
+            const down: c.UINT = if (g.button == .right) c.WM_RBUTTONDOWN else if (i % 2 == 0) c.WM_LBUTTONDOWN else c.WM_LBUTTONDBLCLK;
+            _ = c.SendMessageW(hwnd, down, held, start);
+            var end = start;
+            if (i + 1 == g.count) {
+                if (g.tip) |tip| {
+                    end = Touch.packedPoint(.{ .x = m.left + tip.x * m.width, .y = m.top + tip.y * m.height });
+                    _ = c.SendMessageW(hwnd, c.WM_MOUSEMOVE, held, end);
+                }
+            }
+            _ = c.SendMessageW(hwnd, if (g.button == .left) c.WM_LBUTTONUP else c.WM_RBUTTONUP, mods, end);
+            try std.testing.expect(state.anchor == null and c.GetCapture() != hwnd);
+        }
+        const text = try state.terminal.text(std.testing.allocator, .active_selection);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(g.expected, text);
+        try std.testing.expectEqualStrings(g.expected, state.primary_text orelse return error.NoPrimarySelection);
+    }
+}
+
+test "high resolution wheel scrolls the viewport and respects mouse tracking" {
+    try isolatedInputTest(exerciseWindowInput, .{.wheel});
+}
+
+fn wheelInput(delta: i16, mods: c.WPARAM) c.WPARAM {
+    const units: u16 = @bitCast(delta);
+    return (@as(c.WPARAM, units) << 16) | mods;
+}
+
+fn exerciseWheelScroll(state: *Window) !void {
+    state.keyboard = try Keyboard.init();
+    defer state.keyboard.deinit();
+    state.terminal.write("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk\r\nl");
+    var point = c.POINT{ .x = state.renderer.metrics.left, .y = state.renderer.metrics.top };
+    try std.testing.expect(c.ClientToScreen(state.hwnd, &point) != 0);
+    const pos = Touch.packedPoint(point);
+    const check = struct {
+        fn send(w: *Window, at: c.LPARAM, message: c.UINT, delta: i16, mods: c.WPARAM, top: u8) !void {
+            _ = c.SendMessageW(w.hwnd, message, wheelInput(delta, mods), at);
+            const visible = try w.terminal.text(std.testing.allocator, .visible);
+            defer std.testing.allocator.free(visible);
+            errdefer std.debug.print("wheel message={d} delta={d} mods={d} viewport={s}\n", .{ message, delta, mods, visible });
+            try std.testing.expect(visible.len > 0 and visible[0] == top);
+        }
+    }.send;
+    const a = state.storage.allocator();
+    try check(state, pos, c.WM_MOUSEWHEEL, 39, 0, 'i');
+    try check(state, pos, c.WM_MOUSEWHEEL, 1, 0, 'h');
+    try check(state, pos, c.WM_MOUSEWHEEL, -40, 0, 'i');
+    try state.settings.set(a, "scrollback", "multiplier", .{ .number = 1.5 });
+    try check(state, pos, c.WM_MOUSEWHEEL, 120, 0, 'h');
+    try check(state, pos, c.WM_MOUSEWHEEL, 120, 0, 'f');
+    try check(state, pos, c.WM_MOUSEWHEEL, -120, 0, 'g');
+    try check(state, pos, c.WM_MOUSEWHEEL, -120, 0, 'i');
+    try state.settings.set(a, "scrollback", "multiplier", .{ .number = 1 });
+    const bindings = &state.settings.mouse_bindings;
+    try bindings.set(a, "scrollback-up-mouse", "BTN_WHEEL_BACK BTN_WHEEL_LEFT");
+    try bindings.set(a, "scrollback-down-mouse", "BTN_WHEEL_FORWARD BTN_WHEEL_RIGHT");
+    try bindings.validate();
+    try check(state, pos, c.WM_MOUSEHWHEEL, -60, 0, 'i');
+    try check(state, pos, c.WM_MOUSEWHEEL, 60, 0, 'i');
+    try check(state, pos, c.WM_MOUSEHWHEEL, -60, 0, 'h');
+    try check(state, pos, c.WM_MOUSEWHEEL, 60, 0, 'g');
+    try check(state, pos, c.WM_MOUSEHWHEEL, 120, 0, 'h');
+    state.terminal.write("\x1b[?1000h\x1b[?1006h");
+    try check(state, pos, c.WM_MOUSEWHEEL, 120, 0, 'h');
+    try check(state, pos, c.WM_MOUSEWHEEL, 120, c.MK_SHIFT, 'g');
+    try bindings.set(a, "selection-override-modifiers", "none");
+    // The same chord must be locally bound, but only work after tracking ends.
+    try bindings.set(a, "scrollback-up-mouse", "BTN_WHEEL_BACK Shift+BTN_WHEEL_BACK");
+    try bindings.validate();
+    try check(state, pos, c.WM_MOUSEWHEEL, 120, c.MK_SHIFT, 'g');
+    state.terminal.write("\x1b[?1000l");
+    try check(state, pos, c.WM_MOUSEWHEEL, 120, c.MK_SHIFT, 'f');
+}
+
+test "multi-button mouse capture routes middle paste and remapped zoom" {
+    try isolatedInputTest(exerciseWindowInput, .{.actions});
+}
+
+fn exerciseMouseActions(state: *Window) !void {
+    const hwnd = state.hwnd;
+    const a = state.storage.allocator();
+    const bindings = &state.settings.mouse_bindings;
+    defer state.query.text.deinit(allocator);
+    defer state.last_query.deinit(allocator);
+    defer if (state.search) |*search| search.deinit();
+    state.primary_text = try allocator.dupe(u8, "选区");
+    try state.clipboard.write(a, "clipboard");
+    try state.find(.start);
+    _ = c.SendMessageW(hwnd, c.WM_MBUTTONDOWN, c.MK_MBUTTON, 0);
+    _ = c.SendMessageW(hwnd, c.WM_MBUTTONUP, 0, 0);
+    try std.testing.expectEqualStrings("选区", state.query.text.items);
+    try state.find(.cancel);
+
+    state.settings.resize_keep_grid = false;
+    try state.updateSize();
+    const initial = state.renderer.metrics.zoom;
+    const up = wheelInput(120, c.MK_CONTROL);
+    const down = wheelInput(-120, c.MK_CONTROL);
+    _ = c.SendMessageW(hwnd, c.WM_MOUSEWHEEL, up, 0);
+    const larger = initial.adjust(state.settings.font_adjustment, 1);
+    try std.testing.expectEqual(larger, state.renderer.metrics.zoom);
+    _ = c.SendMessageW(hwnd, c.WM_MOUSEWHEEL, down, 0);
+    try std.testing.expectEqual(initial, state.renderer.metrics.zoom);
+
+    try bindings.set(a, "font-increase", "BTN_MIDDLE");
+    try std.testing.expectError(error.DuplicateMouseBinding, bindings.validate());
+    try bindings.set(a, "primary-paste", "Control+BTN_MIDDLE");
+    try bindings.validate();
+    _ = c.SendMessageW(hwnd, c.WM_MBUTTONDOWN, c.MK_MBUTTON, 0);
+    _ = c.SendMessageW(hwnd, c.WM_MBUTTONUP, 0, 0);
+    try std.testing.expectEqual(larger, state.renderer.metrics.zoom);
+    try state.find(.start);
+    _ = c.SendMessageW(hwnd, c.WM_MBUTTONDOWN, c.MK_MBUTTON | c.MK_CONTROL, 0);
+    _ = c.SendMessageW(hwnd, c.WM_MBUTTONUP, c.MK_CONTROL, 0);
+    try std.testing.expectEqualStrings("选区", state.query.text.items);
+    try state.find(.cancel);
+}
+
+test "search editing and scrollback bindings preserve query and viewport boundaries" {
+    try isolatedInputTest(exerciseWindowInput, .{.bindings});
+}
+
+fn exerciseSearchBindings(state: *Window) !void {
+    const arena = state.storage.allocator();
+    defer state.query.text.deinit(allocator);
+    defer state.last_query.deinit(allocator);
+    defer if (state.search) |*search| search.deinit();
+    state.grid_rows = 4;
+    state.grid_cols = 20;
+    state.terminal.write("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk\r\nl");
+    const keys = [_][]const u8{ "F1", "F2", "F3", "F4", "F5", "F6", "Shift+Page_Up", "Shift+Page_Down" };
+    for ([_][]const u8{ "scrollback-up-line", "scrollback-down-line", "scrollback-up-half-page", "scrollback-down-half-page", "scrollback-home", "scrollback-end" }, keys[0..6]) |action, key| {
+        try state.settings.bindings.set(arena, action, key);
+        try state.settings.search_bindings.set(arena, action, key);
+    }
+    for ([_]bool{ false, true }) |searching| {
+        if (searching) {
+            try state.find(.start);
+            try state.searchInput("kl");
+            try pressWindowBinding(state, "Left");
+        }
+        for ([_]struct { []const u8, u8 }{
+            .{ "F6", 'i' },              .{ "F2", 'i' }, .{ "Shift+Page_Up", 'e' },
+            .{ "F1", 'd' },              .{ "F2", 'e' }, .{ "F3", 'c' },
+            .{ "F4", 'e' },              .{ "F5", 'a' }, .{ "F1", 'a' },
+            .{ "Shift+Page_Down", 'e' }, .{ "F6", 'i' },
+        }) |step| {
+            errdefer std.debug.print("key={s} search={}\n", .{ step[0], searching });
+            try pressWindowBinding(state, step[0]);
+            const visible = try state.terminal.text(std.testing.allocator, .visible);
+            defer std.testing.allocator.free(visible);
+            try std.testing.expectEqual(step[1], visible[0]);
+            if (searching) {
+                try std.testing.expect(state.search != null);
+                try std.testing.expectEqualStrings("kl", state.query.text.items);
+                try std.testing.expectEqual(@as(usize, 1), state.query.cursor);
+            }
+        }
+    }
+    try state.find(.cancel);
+    state.terminal.write("\x1b[?1049h");
+    for (keys) |key| {
+        const chord = try @import("bindings.zig").Chord.parse(key);
+        try std.testing.expect(try state.dispatchChord(chord) == null);
+    }
+    try state.find(.start);
+    try state.searchInput("alt");
+    for (keys) |key| try pressWindowBinding(state, key);
+    try std.testing.expectEqualStrings("alt", state.query.text.items);
+    try state.find(.cancel);
+    state.terminal.write("\x1b[?1049l");
+    try state.find(.start);
+    const phrase = "中e\u{301} 🦀z";
+    try state.searchInput(phrase);
+    for ([_]struct { []const u8, usize, []const u8 }{
+        .{ "End", 12, phrase },           .{ "Delete", 12, phrase },
+        .{ "Control+Left", 7, phrase },   .{ "Alt+b", 0, phrase },
+        .{ "BackSpace", 0, phrase },      .{ "Right", 3, phrase },
+        .{ "Control+f", 6, phrase },      .{ "Control+b", 3, phrase },
+        .{ "Left", 0, phrase },           .{ "Control+Right", 7, phrase },
+        .{ "Alt+f", 12, phrase },         .{ "Control+a", 0, phrase },
+        .{ "Delete", 0, "e\u{301} 🦀z" },
+        .{ "Right", 3, "e\u{301} 🦀z" },
+        .{ "BackSpace", 0, " 🦀z" },
+        .{ "Control+e", 6, " 🦀z" },
+        .{ "Control+BackSpace", 1, " " }, .{ "Control+u", 0, "" },
+        .{ "Delete", 0, "" },             .{ "BackSpace", 0, "" },
+    }) |case| {
+        errdefer std.debug.print("query key={s}\n", .{case[0]});
+        try pressWindowBinding(state, case[0]);
+        try std.testing.expectEqualStrings(case[2], state.query.text.items);
+        try std.testing.expectEqual(case[1], state.query.cursor);
+    }
+    for ([_][]const u8{ "Control+Delete", "Alt+d" }) |key| {
+        try state.searchInput(phrase);
+        for ([_][]const u8{ "Home", key }) |name|
+            try pressWindowBinding(state, name);
+        try std.testing.expectEqualStrings("🦀z", state.query.text.items);
+        try pressWindowBinding(state, "Control+k");
+        try std.testing.expectEqualStrings("", state.query.text.items);
+    }
+}
+
+test "search editing extends matches, pastes, enters codepoints and recalls the last query" {
+    try isolatedInputTest(exerciseWindowInput, .{.search});
+}
+
+fn pressWindowBinding(state: *Window, key: []const u8) !void {
+    errdefer std.debug.print("window binding {s}\n", .{key});
+    try std.testing.expect((try state.dispatchChord(try @import("bindings.zig").Chord.parse(key))) orelse false);
+}
+
+fn exerciseSearchMatches(state: *Window) !void {
+    const arena = state.storage.allocator();
+    defer state.query.text.deinit(allocator);
+    defer state.last_query.deinit(allocator);
+    defer if (state.search) |*search| search.deinit();
+    state.keyboard = try Keyboard.init();
+    defer state.keyboard.deinit();
+    try state.settings.search_bindings.set(arena, "extend-backward-to-next-whitespace", "F7");
+    try state.settings.search_bindings.set(arena, "unicode-input", "F8");
+    state.terminal.write("one\r\ntwo\r\nend\r\nOne ab:mid:cd end");
+    try pressWindowBinding(state, "Control+Shift+r");
+    try std.testing.expect(state.search != null);
+    try state.searchInput("mid");
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "Shift+Left", ":mid" },
+        .{ "Shift+Right", ":mid:" },
+        .{ "Control+Shift+Left", "ab:mid:" },
+        .{ "Control+Shift+Right", "ab:mid:cd" },
+        .{ "Control+u", "" },
+    }) |case| {
+        try pressWindowBinding(state, case[0]);
+        try std.testing.expectEqualStrings(case[1], state.query.text.items);
+    }
+    try state.searchInput("mid");
+    try pressWindowBinding(state, "F7");
+    try pressWindowBinding(state, "Control+Shift+w");
+    try std.testing.expectEqualStrings("ab:mid:cd", state.query.text.items);
+    try pressWindowBinding(state, "Control+u");
+    try state.searchInput("two");
+    try pressWindowBinding(state, "Shift+Down");
+    try pressWindowBinding(state, "Shift+Up");
+    try std.testing.expectEqualStrings("one\ntwo\nend", state.query.text.items);
+    try pressWindowBinding(state, "Control+u");
+    state.primary_text = try allocator.dupe(u8, "选区");
+    try state.clipboard.write(std.testing.allocator, "clip\nboard");
+    try pressWindowBinding(state, "Control+v");
+    try pressWindowBinding(state, "Home");
+    try pressWindowBinding(state, "Shift+Insert");
+    try pressWindowBinding(state, "F8");
+    for ("1F980\r") |key| {
+        try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYDOWN, .wParam = key }, .{}));
+        _ = try state.specialKeyWithState(.{ .message = c.WM_KEYUP, .wParam = key }, .{});
+    }
+    try std.testing.expect(state.unicode_input == null);
+    try std.testing.expectEqualStrings("选区🦀clip board", state.query.text.items);
+    try pressWindowBinding(state, "Escape");
+    try std.testing.expect(state.search == null);
+    try std.testing.expectEqualStrings("选区", state.primary_text.?);
+    try state.find(.start);
+    try pressWindowBinding(state, "Control+r");
+    try std.testing.expectEqualStrings("选区🦀clip board", state.query.text.items);
+    try pressWindowBinding(state, "Control+u");
+    try state.searchInput("One");
+    try state.refreshSearch();
+    try std.testing.expectEqual(1, state.search.?.total);
+    try pressWindowBinding(state, "Control+u");
+    try state.searchInput("one");
+    try state.refreshSearch();
+    try std.testing.expectEqual(2, state.search.?.total);
+    const initial = state.search.?.position;
+    try pressWindowBinding(state, "Control+r");
+    try std.testing.expect(initial != state.search.?.position);
+    try pressWindowBinding(state, "Control+r");
+    try std.testing.expectEqual(initial, state.search.?.position);
+    try pressWindowBinding(state, "Control+s");
+    try std.testing.expect(initial != state.search.?.position);
+    try pressWindowBinding(state, "Control+s");
+    try std.testing.expectEqual(initial, state.search.?.position);
+    try pressWindowBinding(state, "Return");
+    try std.testing.expect(state.search == null);
+    try std.testing.expectEqualStrings("One", state.primary_text.?);
+    try state.find(.start);
+    try pressWindowBinding(state, "Control+r");
+    try std.testing.expectEqualStrings("one", state.query.text.items);
+    try pressWindowBinding(state, "Control+g");
+}
+
+test "URL labels yield to cancel and toggle bindings until rebound" {
+    try isolatedInputTest(exerciseWindowInput, .{.url_keys});
+}
+
+fn exerciseUrlKeys(state: *Window) !void {
+    const arena = state.storage.allocator();
+    state.view = try grid.Grid.init();
+    defer state.view.deinit();
+    defer state.endLinks();
+    state.settings.url_letters = wide("T1");
+    state.terminal.write("\x1b]8;;https://a.org\x07alias\x1b]8;;\x07");
+    try state.clipboard.write(std.testing.allocator, "unchanged");
+    for ([_]u8{ c.VK_ESCAPE, 'C', 'G', 'D' }) |cancel| {
+        try state.startLinks(.copy);
+        try std.testing.expectEqualSlices(u16, wide("T"), state.links.?.items.items[0].label);
+        try state.linkInput(.{ .vk = 'T' }, 't', false);
+        try std.testing.expect(state.links.?.show_uri);
+        try std.testing.expectEqualSlices(u16, wide("T https://a.org"), state.links.?.items.items[0].detail);
+        try state.linkInput(.{ .vk = 'T' }, 't', false);
+        try std.testing.expect(!state.links.?.show_uri);
+        const mods = Window.KeyState{ .ctrl = cancel != c.VK_ESCAPE };
+        try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYDOWN, .wParam = cancel }, mods));
+        try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYUP, .wParam = cancel }, mods));
+        try std.testing.expect(state.links == null);
+    }
+    try state.settings.url_bindings.set(arena, "toggle-url-visible", "F9");
+    try state.settings.url_bindings.set(arena, "cancel", "t");
+    try state.settings.url_bindings.validate();
+    try state.startLinks(.copy);
+    try state.linkKey(.{ .vk = c.VK_ESCAPE });
+    try std.testing.expect(state.links != null);
+    try state.linkKey(.{ .vk = c.VK_F9 });
+    try std.testing.expect(state.links.?.show_uri);
+    try state.linkInput(.{ .vk = 'T' }, 't', false);
+    try std.testing.expect(state.links == null);
+    const before = try state.clipboard.read(std.testing.allocator);
+    defer std.testing.allocator.free(before);
+    try std.testing.expectEqualStrings("unchanged", before);
+    try state.settings.url_bindings.set(arena, "cancel", "Escape");
+    try state.startLinks(.copy);
+    try state.linkInput(.{ .vk = 'T' }, 't', false);
+    try std.testing.expect(state.links == null);
+    const after = try state.clipboard.read(std.testing.allocator);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings("https://a.org", after);
+}
+
+test "prompt navigation keys respect scrollback boundaries" {
+    try isolatedInputTest(exerciseWindowInput, .{.prompts});
+}
+
+fn exercisePromptKeys(state: *Window) !void {
+    const prev = "Control+Shift+z";
+    const next = "Control+Shift+x";
+    state.terminal.write("\x1b]133;A\x07a\r\nb\r\n\x1b]133;A\x07c\r\n\x1b]133;P;k=c\x07d\r\n\x1b]133;B\x07e\r\n\x1b]133;C\x07f\r\ng\r\n\x1b]133;D\x07\x1b]133;A\x07h");
+    for ([_][]const u8{ next, prev, prev, prev, next, next, next }, "ecaacee") |key, top| {
+        try pressWindowBinding(state, key);
+        const visible = try state.terminal.text(std.testing.allocator, .visible);
+        defer std.testing.allocator.free(visible);
+        try std.testing.expectEqual(top, visible[0]);
+    }
+    state.terminal.write("\x1b[?1049h");
+    for ([_][]const u8{ prev, next }) |key| {
+        const chord = try @import("bindings.zig").Chord.parse(key);
+        try std.testing.expect(try state.dispatchChord(chord) == null);
+    }
+    state.terminal.write("\x1b[?1049l");
+    try pressWindowBinding(state, prev);
+    const restored = try state.terminal.text(std.testing.allocator, .visible);
+    defer std.testing.allocator.free(restored);
+    try std.testing.expectEqualStrings("c\nd\ne\nf", restored);
+}
+
+test "font zoom keys increase decrease and reset with main and keypad keys" {
+    try isolatedInputTest(exerciseWindowInput, .{.zoom});
+}
+
+fn exerciseZoomKeys(state: *Window) !void {
+    state.settings.resize_keep_grid = false;
+    try state.updateSize();
+    const initial = state.renderer.metrics.zoom;
+    const step = state.settings.font_adjustment;
+    const larger = initial.adjust(step, 1);
+    const smaller = initial.adjust(step, -1);
+    for ([_][]const u8{ "Control+equal", "Control+plus" }) |key| {
+        try pressWindowBinding(state, key);
+        try std.testing.expectEqual(larger, state.renderer.metrics.zoom);
+        try pressWindowBinding(state, "Control+minus");
+        try std.testing.expectEqual(initial, state.renderer.metrics.zoom);
+    }
+    try pressWindowBinding(state, "Control+minus");
+    try std.testing.expectEqual(smaller, state.renderer.metrics.zoom);
+    try pressWindowBinding(state, "Control+0");
+    try std.testing.expectEqual(initial, state.renderer.metrics.zoom);
+    for ([_]u32{ c.VK_ADD, c.VK_NUMPAD0, c.VK_SUBTRACT, c.VK_NUMPAD0 }, [_]@TypeOf(initial){ larger, initial, smaller, initial }) |vk, expected| {
+        const mods = Window.KeyState{ .ctrl = true, .num_lock = true };
+        try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYDOWN, .wParam = vk }, mods));
+        try std.testing.expect(try state.specialKeyWithState(.{ .message = c.WM_KEYUP, .wParam = vk }, mods));
+        try std.testing.expectEqual(expected, state.renderer.metrics.zoom);
+    }
+}
+
+test "bell actions respect focus and independent command and notification limits" {
+    try isolatedInputTest(exerciseWindowInput, .{.bell});
+}
+
+fn exerciseBell(state: *Window) !void {
+    defer state.pipes.deinit();
+    defer _ = c.KillTimer(state.hwnd, 2);
+    const cfg = &state.settings;
+    try std.testing.expect(cfg.bell_system and !cfg.bell_visual and !cfg.bell_urgent and !cfg.bell_notify and cfg.bell_command == null and !cfg.bell_command_focused);
+    cfg.bell_system = false;
+    cfg.bell_visual = true;
+    cfg.bell_notify = true;
+    cfg.notification_command = &.{}; // Exercise dispatch without a system banner.
+    cfg.inhibit_focused = true;
+    cfg.bell_command = "cmd.exe /d /q /c exit 0";
+    _ = c.SetFocus(state.hwnd);
+    try std.testing.expectEqual(state.hwnd, c.GetFocus());
+    state.terminal.write("\x07");
+    const before = c.GetTickCount64();
+    state.handleAlerts();
+    try std.testing.expect(state.flashing and state.next_bell >= before + 200 and state.next_bell <= c.GetTickCount64() + 200);
+    try std.testing.expect(state.next_notification == 0 and state.next_command == 0 and state.pipes.stop == null);
+
+    // Move the deadlines instead of depending on scheduler timing.
+    _ = c.SetFocus(null);
+    try std.testing.expect(c.GetFocus() != state.hwnd);
+    state.flashing = false;
+    state.next_bell = std.math.maxInt(u64);
+    state.terminal.write("\x07");
+    state.handleAlerts();
+    try std.testing.expect(!state.flashing and state.next_command == 0 and state.next_notification == 0);
+    state.next_bell = 0;
+    state.terminal.write("\x07");
+    state.handleAlerts();
+    try std.testing.expect(state.flashing and state.pipes.workers.items.len == 1);
+    try std.testing.expectEqual(state.next_bell + 800, state.next_command);
+    try std.testing.expectEqual(state.next_command, state.next_notification);
+    state.next_command = std.math.maxInt(u64);
+    state.next_notification = std.math.maxInt(u64);
+    state.next_bell = 0;
+    state.terminal.write("\x07");
+    state.handleAlerts();
+    try std.testing.expectEqual(std.math.maxInt(u64), state.next_command);
+    try std.testing.expectEqual(std.math.maxInt(u64), state.next_notification);
+
+    _ = c.SetFocus(state.hwnd);
+    try std.testing.expectEqual(state.hwnd, c.GetFocus());
+    cfg.bell_command_focused = true;
+    state.next_bell = 0;
+    state.next_command = 0;
+    state.terminal.write("\x07");
+    state.handleAlerts();
+    try std.testing.expectEqual(state.next_bell + 800, state.next_command);
+}
+
+fn exerciseWindowInput(which: enum { targets, words, extend, wheel, actions, bindings, search, url_keys, regex_keys, prompts, zoom, bell }) !void {
+    try register();
+    defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
+    const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole drag selection"), c.WS_POPUP, 0, 0, 240, 126, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
+    defer _ = c.DestroyWindow(hwnd);
+    const a = std.testing.allocator;
+    var block: c.HGLOBAL = null;
+    defer if (block) |handle| {
+        _ = c.GlobalFree(handle);
+    };
+    var state = Window{
+        .hwnd = hwnd,
+        .source = .{ .io = std.testing.io, .path = null },
+        .settings = .{},
+        .storage = std.heap.ArenaAllocator.init(a),
+        .renderer = try Renderer.init(Metrics.scaled(96, .{}, 16), wide("Consolas")),
+        .terminal = try Terminal.init(20, 4),
+        .clipboard = .{ .owner = null, .test_block = &block },
+    };
+    defer state.terminal.deinit();
+    defer state.storage.deinit();
+    defer state.renderer.deinit();
+    defer if (state.primary_text) |text| allocator.free(text);
+    state.mouse = try Mouse.init();
+    defer state.mouse.deinit();
+    active = &state;
+    defer active = null;
+    defer if (c.GetCapture() == hwnd) {
+        _ = c.ReleaseCapture();
+    };
+    const m = state.renderer.metrics;
+    try state.mouse.resize(20, 4, m.width, m.height);
+    if (which == .bindings) return exerciseSearchBindings(&state);
+    if (which == .search) return exerciseSearchMatches(&state);
+    if (which == .url_keys) return exerciseUrlKeys(&state);
+    if (which == .regex_keys) return exerciseRegexKeys(&state);
+    if (which == .prompts) return exercisePromptKeys(&state);
+    if (which == .zoom) return exerciseZoomKeys(&state);
+    if (which == .bell) return exerciseBell(&state);
+    if (which == .extend) return exerciseMouseExtension(&state);
+    if (which == .wheel) return exerciseWheelScroll(&state);
+    if (which == .actions) return exerciseMouseActions(&state);
+    if (which == .words) {
+        defer state.query.text.deinit(allocator);
+        defer state.last_query.deinit(allocator);
+        defer if (state.search) |*search| search.deinit();
+        state.settings.selection_target = .none;
+        state.terminal.write("x\u{2003}[dir/name.txt]\u{2003}y");
+        const pos = (@as(c.LPARAM, m.top) << 16) + m.left + 8 * m.width;
+        for ([_]struct { ?[]const u8, []const u8 }{
+            .{ null, "dir/name.txt" },
+            .{ "[]/。", "name.txt" },
+            .{ "[]/.", "name" },
+            .{ "", "[dir/name.txt]" },
+        }) |case| {
+            if (case[0]) |delimiters| try state.settings.set(state.storage.allocator(), "main", "word-delimiters", .{ .str = delimiters });
+            for ([_]bool{ false, true }) |token| {
+                const expected = if (token) "[dir/name.txt]" else case[1];
+                const mods: c.WPARAM = if (token) c.MK_CONTROL else 0;
+                state.clicks.count = 0;
+                _ = c.SendMessageW(hwnd, c.WM_LBUTTONDBLCLK, c.MK_LBUTTON | mods, pos);
+                _ = c.SendMessageW(hwnd, c.WM_LBUTTONUP, mods, pos);
+                const selected = try state.terminal.text(a, .active_selection);
+                defer a.free(selected);
+                try std.testing.expectEqualStrings(expected, selected);
+                try state.find(.start);
+                try state.searchInput("am");
+                try state.searchKey(if (token) .@"extend-backward-to-next-whitespace" else .@"extend-backward-to-word-boundary");
+                try state.searchKey(if (token) .@"extend-to-next-whitespace" else .@"extend-to-word-boundary");
+                try std.testing.expectEqualStrings(expected, state.query.text.items);
+                try state.find(.cancel);
+            }
+        }
+        return;
+    }
+    state.terminal.write("xhello world");
+    const start = (@as(c.LPARAM, m.top) << 16) + m.left + m.width;
+    const end = start + 4 * m.width;
+    for ([_]Config.SelectionTarget{ .primary, .clipboard, .both, .none }) |target| {
+        try state.settings.set(state.storage.allocator(), "main", "selection-target", .{ .str = @tagName(target) });
+        for ([_]bool{ false, true }) |reverse| {
+            if (state.primary_text) |text| allocator.free(text);
+            state.primary_text = null;
+            state.primary_text = try allocator.dupe(u8, "primary");
+            try state.clipboard.write(a, "clipboard");
+            state.clicks.count = 0;
+            const tip = if (reverse) start else end;
+            _ = c.SendMessageW(hwnd, c.WM_LBUTTONDOWN, c.MK_LBUTTON, if (reverse) end else start);
+            _ = c.SendMessageW(hwnd, c.WM_MOUSEMOVE, c.MK_LBUTTON, tip);
+            try std.testing.expect(state.anchor != null and c.GetCapture() == hwnd);
+            try std.testing.expectEqualStrings("primary", state.primary_text.?);
+            const before = try state.clipboard.read(a);
+            defer a.free(before);
+            try std.testing.expectEqualStrings("clipboard", before);
+            _ = c.SendMessageW(hwnd, c.WM_LBUTTONUP, 0, tip);
+            try std.testing.expect(state.anchor == null and c.GetCapture() != hwnd);
+            const selected = try state.terminal.text(a, .active_selection);
+            defer a.free(selected);
+            try std.testing.expectEqualStrings("hello", selected);
+            const after = try state.clipboard.read(a);
+            defer a.free(after);
+            try std.testing.expectEqualStrings(if (target == .clipboard or target == .both) "hello" else "clipboard", after);
+            try std.testing.expectEqualStrings(if (target == .primary or target == .both) "hello" else "primary", state.primary_text.?);
+        }
+    }
+}
+
+test "multi-button mouse capture loss releases a long-press touch for the next contact" {
+    try register();
+    defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
+    const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole touch test"), c.WS_POPUP, 0, 0, 240, 126, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
+    defer _ = c.DestroyWindow(hwnd);
+    var state = Window{
+        .hwnd = hwnd,
+        .source = .{ .io = std.testing.io, .path = null },
+        .settings = .{ .selection_target = .none },
+        .storage = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .renderer = try Renderer.init(Metrics.scaled(96, .{}, 16), wide("Consolas")),
+        .terminal = try Terminal.init(20, 4),
+    };
+    defer state.terminal.deinit();
+    defer state.storage.deinit();
+    defer state.renderer.deinit();
+    state.mouse = try Mouse.init();
+    defer state.mouse.deinit();
+    active = &state;
+    defer active = null;
+    defer if (c.GetCapture() == hwnd) {
+        _ = c.ReleaseCapture();
+    };
+    const m = state.renderer.metrics;
+    try state.mouse.resize(20, 4, m.width, m.height);
+    state.terminal.write("touch");
+    var point = c.POINT{ .x = m.left, .y = m.top };
+    try std.testing.expect(c.ClientToScreen(hwnd, &point) != 0);
+    var info = c.POINTER_INFO{ .pointerType = c.PT_TOUCH, .pointerId = 1, .pointerFlags = c.POINTER_FLAG_PRIMARY, .dwTime = 10, .ptPixelLocation = point };
+    try std.testing.expect(Touch.contact(&state, hwnd, c.WM_POINTERDOWN, info));
+    info.dwTime += state.settings.long_press_delay;
+    try std.testing.expect(Touch.contact(&state, hwnd, c.WM_POINTERUPDATE, info));
+    try std.testing.expect(state.anchor == null);
+    info.dwTime += 1;
+    info.ptPixelLocation.x += 4 * m.width;
+    try std.testing.expect(Touch.contact(&state, hwnd, c.WM_POINTERUPDATE, info));
+    try std.testing.expect(state.anchor != null and c.GetCapture() == hwnd);
+    const selected = try state.terminal.text(std.testing.allocator, .active_selection);
+    defer std.testing.allocator.free(selected);
+    try std.testing.expectEqualStrings("touch", selected);
+    try std.testing.expect(c.ReleaseCapture() != 0);
+    try std.testing.expect(state.anchor == null and state.touch == null);
+    info.pointerId = 2;
+    try std.testing.expect(Touch.contact(&state, hwnd, c.WM_POINTERDOWN, info));
+    try std.testing.expect(state.touch != null and state.touch.?.id == 2);
+    info.pointerId = 1;
+    try std.testing.expect(Touch.contact(&state, hwnd, c.WM_POINTERUP, info));
+    try std.testing.expect(state.touch != null and state.touch.?.id == 2);
+    _ = c.SendMessageW(hwnd, c.WM_POINTERCAPTURECHANGED, 1, 0);
+    try std.testing.expect(state.touch != null);
+    _ = c.SendMessageW(hwnd, c.WM_POINTERCAPTURECHANGED, 2, 0);
+    try std.testing.expect(state.touch == null);
+}
 
 test "touch retains fractional cells and locks scrolling or dragging across timer wrap" {
     var t = Touch{ .id = 2, .start = 200, .delay = 400, .origin = .{ .x = 100, .y = 100 } };
@@ -9320,6 +11066,11 @@ fn procedure(hwnd: c.HWND, msg: c.UINT, w: c.WPARAM, l: c.LPARAM) callconv(.c) c
             if (msg == c.WM_XBUTTONUP) return 1;
         },
         c.WM_CAPTURECHANGED => {
+            // Long press borrows mouse capture. Losing it ends that drag
+            // even if the pointer-up message goes to the new owner.
+            if (state.touch) |touch| {
+                if (touch.mode == .drag) state.touch = null;
+            }
             state.finishDrag();
             state.cancelMouseCapture() catch |err| state.logError("mouse release failed ({s})", .{@errorName(err)});
         },
@@ -9430,7 +11181,7 @@ pub fn register() !void {
 }
 
 pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.HANDLE, streams: ?@import("session").AppletStreams, peer: ?Peer) !u32 {
-    const client = if (peer) |p| p.process else null;
+    var client = if (peer) |p| p.process else null;
     const owners = Session.Owners{ .caller = caller, .client = client };
     try owners.check();
     const previous = c.SetThreadDpiAwarenessContext(c.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -9442,6 +11193,7 @@ pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.
     defer state.terminal.deinit();
     defer state.storage.deinit();
     state.peer = peer;
+    state.pipes.client_environment = source.client_environment;
     state.owners = owners;
     defer if (state.peer == null) state.runtime.deinit();
     state.settings = try source.load(state.storage.allocator(), state.scriptRuntime());
@@ -9473,6 +11225,7 @@ pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.
     var utf8_term: [384]u8 = undefined;
     const configured_term = if (state.settings.environment) |env| env.get("TERM") else null;
     const term_name = configured_term orelse blk: {
+        if (source.client_environment) |env| break :blk env.get("TERM") orelse "";
         const n = c.GetEnvironmentVariableW(wide("TERM"), &wide_term, wide_term.len);
         if (n == 0 or n >= wide_term.len) break :blk "";
         const size = std.unicode.utf16LeToUtf8(&utf8_term, wide_term[0..n]) catch break :blk "";
@@ -9536,7 +11289,7 @@ pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.
     };
     try owners.check();
     try state.settings.context.emit(.{ .kind = .ready, .cols = size.cols, .rows = size.rows });
-    var task = try Session.launchWithLogin(allocator, command orelse state.settings.shell, size.cols, size.rows, &state, streams, state.settings.working_directory, state.settings.environment, state.settings.login_shell, owners);
+    var task = try Session.launchWithLogin(allocator, command orelse state.settings.shell, size.cols, size.rows, &state, streams, state.settings.working_directory, .{ .base = source.client_environment, .overrides = state.settings.environment }, state.settings.login_shell, owners);
     defer if (state.task != null) task.close();
     state.task = &task;
     try owners.check();
@@ -9550,6 +11303,11 @@ pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.
     defer state.disconnect(&entry);
     try owners.check();
     _ = c.ShowWindow(state.hwnd, c.SW_SHOW);
+    if (source.no_wait) {
+        try peer.?.started();
+        state.owners.client = null;
+        client = null;
+    }
     var handles: [6 + script.wait_capacity]c.HANDLE = undefined;
     handles[0..3].* = .{ task.process, caller orelse client, client };
     const timer_index: u32 = 1 + @as(u32, @intFromBool(caller != null)) + @as(u32, @intFromBool(client != null));

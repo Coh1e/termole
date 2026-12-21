@@ -2,12 +2,15 @@ const std = @import("std");
 const win = std.os.windows;
 const H = win.HANDLE;
 const window = @import("window.zig");
+pub const testIsolatedClipboard = window.testIsolatedClipboard;
 const server = @import("server.zig");
 const log = @import("log.zig");
 const Config = @import("config.zig");
 test {
+    _ = server;
     _ = window;
     _ = Config;
+    _ = @import("regex.zig");
     _ = @import("script.zig");
 }
 
@@ -85,6 +88,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     var option_start: usize = undefined;
     var first = nextOption(&args, &option_start);
     var pid_target: ?u32 = null;
+    var client_environment = false;
     var serve = false;
     var no_syslog = false;
     var print_pid: ?[]const u8 = null;
@@ -136,7 +140,13 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
                 continue :options;
             }
         }
-        if (std.mem.eql(u8, flag, "-C") or std.mem.eql(u8, flag, "--check-config")) {
+        if (std.mem.eql(u8, flag, "-N") or std.mem.eql(u8, flag, "--no-wait")) {
+            if (pid_target == null and peer == null) return error.Usage;
+            source.no_wait = true;
+        } else if (std.mem.eql(u8, flag, "-E") or std.mem.eql(u8, flag, "--client-environment")) {
+            if (pid_target == null and peer == null) return error.Usage;
+            client_environment = true;
+        } else if (std.mem.eql(u8, flag, "-C") or std.mem.eql(u8, flag, "--check-config")) {
             if (check_config or pid_target != null or peer != null) return error.Usage;
             check_config = true;
         } else if (std.mem.eql(u8, flag, "-L") or std.mem.eql(u8, flag, "--login-shell")) {
@@ -176,6 +186,10 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     source.overrides = overrides.items;
     if (check_config) {
         if (first != null) return error.Usage;
+        source.discover(a) catch |err| {
+            log.write(.err, @import("script.zig").diagnostic(err));
+            return 230;
+        };
         var runtime = Config.Runtime{};
         defer runtime.deinit();
         const cfg = source.load(a, &runtime) catch |err| {
@@ -188,6 +202,8 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     }
     if (peer) |p| {
         source.client_directory = p.cwd;
+        if (client_environment != (p.environment != null)) return error.InvalidRequest;
+        source.client_environment = p.environment;
         if (source.path) |path| source.path = try std.fs.path.resolveAlloc(a, &.{ p.cwd, path });
         if (source.js_path) |path| source.js_path = try std.fs.path.resolveAlloc(a, &.{ p.cwd, path });
     }
@@ -206,7 +222,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     }
     if (std.mem.eql(u8, mode, "--help") or std.mem.eql(u8, mode, "-h")) {
         if (peer != null) return error.Usage;
-        try std.Io.File.stdout().writeStreamingAll(io, "termole --server [--print-pid FILE|1|2]\n-s, --server    -p, --print-pid FILE|1|2\ntermole --client PID [OPTIONS...]\n" ++ usage ++
+        try std.Io.File.stdout().writeStreamingAll(io, "termole --server [--print-pid FILE|1|2]\n-s, --server    -p, --print-pid FILE|1|2\ntermole --client PID [OPTIONS...]\n-E, --client-environment    -N, --no-wait (client Terminal only)\n" ++ usage ++
             "--class ID (alias for --app-id)    -D, --working-directory DIR\n" ++
             "-W, --window-size-chars COLSxROWS    -w, --window-size-pixels WIDTHxHEIGHT\n" ++
             "-m, --maximized    -F, --fullscreen    -L, --login-shell\n" ++
@@ -226,7 +242,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         return 0;
     }
     const applet = std.mem.eql(u8, mode, "applet");
-    if (applet and source.hold) return error.Usage;
+    if (applet and (source.hold or source.no_wait)) return error.Usage;
     var option = if (applet) (args.next() orelse return error.Usage) else mode;
     const redirect = applet and std.mem.eql(u8, option, "--stderr");
     if (redirect) option = args.next() orelse return error.Usage;
@@ -237,9 +253,10 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     const tail = std.mem.trimStart(u16, args.cmd_line[start..], &.{ ' ', '\t' });
     if (separator and (args.next() orelse return error.Usage).len == 0) return error.Usage;
     const command = if (first != null) try std.unicode.wtf16LeToWtf8Alloc(a, tail) else null;
+    if (pid_target == null) try source.discover(a);
     if (peer == null and pid_target == null) try window.register();
     if (!applet) {
-        if (pid_target) |pid| return server.request(io, pid, line, null, null);
+        if (pid_target) |pid| return server.request(io, pid, line, null, null, client_environment);
         return window.run(source, command, null, null, peer);
     }
     const caller = if (peer) |p| try p.duplicate(0) else try openCaller();
@@ -260,7 +277,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         .stdout = std.Io.File.stdout().handle,
         .stderr = if (redirect) std.Io.File.stderr().handle else null,
     };
-    if (pid_target) |pid| return server.request(io, pid, line, caller, streams);
+    if (pid_target) |pid| return server.request(io, pid, line, caller, streams, client_environment);
     return window.run(source, command, caller, streams, null);
 }
 

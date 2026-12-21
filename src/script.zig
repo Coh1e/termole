@@ -1204,7 +1204,7 @@ fn startTask(ctx: *js.JSContext, argc: c_int, argv: [*c]js.JSValue, applet: bool
     defer if (applet) a.free(line);
     queue.list.ensureUnusedCapacity(a, 1) catch return js.JS_ThrowOutOfMemory(ctx);
     const process = a.create(External) catch return js.JS_ThrowOutOfMemory(ctx);
-    const result = if (applet) External.spawn(line, host.config.working_directory, "", true, host.config.environment) else startBuffered(ctx, line, host.config, if (argc == 3) argv[1] else null);
+    const result = if (applet) External.spawn(line, host.config.working_directory, "", true, .{ .base = host.config.client_environment, .overrides = host.config.environment }) else startBuffered(ctx, line, host.config, if (argc == 3) argv[1] else null);
     process.* = result catch |err| {
         a.destroy(process);
         if (err == error.InputException) return .{ .tag = js.JS_TAG_EXCEPTION };
@@ -1414,7 +1414,7 @@ fn saveFile(io: std.Io, arena: std.mem.Allocator, path: []const u8, bytes: []con
 fn startBuffered(ctx: *js.JSContext, line: []const u8, cfg: *const Config, value: ?js.JSValue) !External {
     var view = InputView{};
     defer view.deinit(ctx);
-    return External.spawn(line, cfg.working_directory, if (value) |v| try view.readData(ctx, v) else null, false, cfg.environment);
+    return External.spawn(line, cfg.working_directory, if (value) |v| try view.readData(ctx, v) else null, false, .{ .base = cfg.client_environment, .overrides = cfg.environment });
 }
 
 const InputView = struct {

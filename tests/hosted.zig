@@ -29,15 +29,52 @@ fn start(io: std.Io, exe: []const u8, pid: []const u8, dir: []const u8, script: 
     });
 }
 
-fn expectLivePrefix(io: std.Io, file: std.Io.File, comptime prefix: []const u8) !void {
+fn expectLivePrefix(comptime line: u32, io: std.Io, file: std.Io.File, comptime prefix: []const u8) !void {
     var log: [prefix.len]u8 = undefined;
     var offset: usize = 0;
+    errdefer std.debug.print("Live output check failed at hosted.zig:{d}, expected {d} bytes\n", .{ line, prefix.len });
     try waitBytes(file, prefix.len);
     while (offset < log.len) offset += try file.readStreaming(io, &.{log[offset..]});
     if (!std.mem.eql(u8, &log, prefix)) return error.DiagnosticMismatch;
 }
 
 fn checkPidFile(io: std.Io, a: std.mem.Allocator, exe: []const u8) !void {
+    {
+        var host = try std.process.spawn(io, .{ .argv = &.{ exe, "--server", "--print-pid=2" }, .stderr = .pipe });
+        defer host.kill(io);
+        const pid = try std.fmt.allocPrint(a, "{d}", .{c.GetProcessId(host.id.?)});
+        const line = try std.fmt.allocPrint(a, "{s}\n", .{pid});
+        try waitBytes(host.stderr.?, line.len);
+        try expectStream(@src().line, io, host.stderr.?, line);
+        var client = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "--", "cmd.exe", "/d", "/c", "exit 19" } });
+        defer client.kill(io);
+        if (c.WaitForSingleObject(client.id.?, 10000) != 0) return error.PidClientTimeout;
+        const result = try client.wait(io);
+        if (result != .exited or result.exited != 19) return error.PidListenerNotReady;
+    }
+    {
+        const dir = std.Io.Dir.cwd();
+        const name = try std.fmt.allocPrint(a, ".zig-cache/redirected-{d}.pid", .{c.GetCurrentProcessId()});
+        const path = try std.unicode.utf8ToUtf16LeAllocZ(a, name);
+        const file = try dir.createFile(io, name, .{ .exclusive = true });
+        defer dir.deleteFile(io, name) catch {};
+        var host = blk: {
+            defer file.close(io);
+            break :blk try std.process.spawn(io, .{ .argv = &.{ exe, "-s", "-p", "1" }, .stdout = .{ .file = file } });
+        };
+        defer host.kill(io);
+        const line = try std.fmt.allocPrint(a, "{d}\n", .{c.GetProcessId(host.id.?)});
+        for (0..200) |_| {
+            if (c.WaitForSingleObject(host.id.?, 10) == 0) return error.PidServerExited;
+            const handle = c.CreateFileW(path.ptr, c.GENERIC_READ, 0, null, c.OPEN_EXISTING, 0, null);
+            if (handle == c.INVALID_HANDLE_VALUE) continue;
+            defer _ = c.CloseHandle(handle);
+            var bytes: [32]u8 = undefined;
+            var n: u32 = 0;
+            if (c.ReadFile(handle, &bytes, bytes.len, &n, null) == 0 or !std.mem.eql(u8, bytes[0..n], line)) return error.PidFileMismatch;
+            break;
+        } else return error.PidRedirectStillOpen;
+    }
     const name = try std.fmt.allocPrint(a, ".zig-cache/托管 {d}.pid", .{c.GetCurrentProcessId()});
     const path = try std.unicode.utf8ToUtf16LeAllocZ(a, name);
     {
@@ -59,7 +96,7 @@ fn checkPidFile(io: std.Io, a: std.mem.Allocator, exe: []const u8) !void {
         var duplicate = try std.process.spawn(io, .{ .argv = &.{ exe, "--server", "--print-pid", name }, .stderr = .pipe });
         defer duplicate.kill(io);
         if (c.WaitForSingleObject(duplicate.id.?, 5000) != 0) return error.PidCollision;
-        try expectStream(io, duplicate.stderr.?, "termole: CreatePidFile\n");
+        try expectStream(@src().line, io, duplicate.stderr.?, "termole: CreatePidFile\n");
         const result = try duplicate.wait(io);
         if (result != .exited or result.exited != 1) return error.PidCollision;
     }
@@ -74,12 +111,12 @@ fn expectRejectedReload(io: std.Io, exe: []const u8, pid: []const u8) !void {
     var rejected = try std.process.spawn(io, .{ .argv = &.{ exe, "reload", pid }, .stderr = .pipe });
     defer rejected.kill(io);
     if (c.WaitForSingleObject(rejected.id.?, 10000) != 0) return error.ReloadTimeout;
-    try expectStream(io, rejected.stderr.?, "termole: ReloadFailed\n");
+    try expectStream(@src().line, io, rejected.stderr.?, "termole: ReloadFailed\n");
     const failed = try rejected.wait(io);
     if (failed != .exited or failed.exited != 1) return error.ExpectedReloadFailure;
 }
 
-fn expectStream(io: std.Io, file: std.Io.File, expected: []const u8) !void {
+fn expectStream(comptime line: u32, io: std.Io, file: std.Io.File, expected: []const u8) !void {
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     while (len < buf.len) {
@@ -88,16 +125,21 @@ fn expectStream(io: std.Io, file: std.Io.File, expected: []const u8) !void {
             else => return err,
         };
     }
-    if (!std.mem.eql(u8, expected, buf[0..len])) return error.StreamMismatch;
+    if (!std.mem.eql(u8, expected, buf[0..len])) {
+        var offset: usize = 0;
+        while (offset < @min(expected.len, len) and expected[offset] == buf[offset]) offset += 1;
+        std.debug.print("Stream mismatch at hosted.zig:{d} byte {d}, expected {d} bytes, received {d}, first differing byte {any}\n", .{ line, offset, expected.len, len, if (offset < len) buf[offset] else null });
+        return error.StreamMismatch;
+    }
 }
 
-fn finish(io: std.Io, child: *Child, bytes: []const u8, diag: []const u8, code: u8) !void {
+fn finish(comptime line: u32, io: std.Io, child: *Child, bytes: []const u8, diag: []const u8, code: u8) !void {
     try child.stdin.?.writeStreamingAll(io, bytes);
     child.stdin.?.close(io);
     child.stdin = null;
     if (c.WaitForSingleObject(child.id.?, 10000) != 0) return error.ChildTimeout;
-    try expectStream(io, child.stdout.?, bytes);
-    try expectStream(io, child.stderr.?, diag);
+    try expectStream(line, io, child.stdout.?, bytes);
+    try expectStream(line, io, child.stderr.?, diag);
     const term = try child.wait(io);
     if (term != .exited or term.exited != code) return error.ExitMismatch;
 }
@@ -114,7 +156,7 @@ fn checkScriptDirectory(io: std.Io, a: std.mem.Allocator, exe: []const u8, plugi
             &.{ app, "applet", "--", "cmd.exe", "/d", "/c", "exit 48" };
         var plain = try std.process.spawn(io, .{ .cwd = .{ .path = project }, .argv = args, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
         defer plain.kill(io);
-        try finish(io, &plain, "", "", 48);
+        try finish(@src().line, io, &plain, "", "", 48);
     }
     var child = try std.process.spawn(io, .{
         .cwd = .{ .path = project },
@@ -172,6 +214,51 @@ fn waitTitle(pid: u32, comptime title: []const u8) !void {
     _ = try windowByTitle(pid, title);
 }
 
+// Observe two transitions from the target's own keyboard loop. A sent
+// WM_NULL can overtake posted keys, and a pre-existing title proves nothing.
+fn checkKeyQueue(pid: u32, hwnd: c.HWND, comptime restored: []const u8) !void {
+    const empty = std.unicode.utf8ToUtf16LeStringLiteral("Find [0/0]    —  Termole");
+    const original = std.unicode.utf8ToUtf16LeStringLiteral(restored);
+    var owner: u32 = 0;
+    const thread = c.GetWindowThreadProcessId(hwnd, &owner);
+    if (thread == 0 or owner != pid) return error.WrongSearchWindow;
+    for ([_]bool{ true, false }) |enter| {
+        const expected: []const u16 = if (enter) empty else original;
+        try reloadKey(hwnd, if (enter) c.VK_F5 else c.VK_ESCAPE);
+        var title: [128]u16 = undefined;
+        var actual: []const u16 = &.{};
+        for (0..500) |step| {
+            if (c.GetWindowThreadProcessId(hwnd, &owner) != thread or owner != pid) return error.SearchWindowReplaced;
+            actual = title[0..@intCast(c.GetWindowTextW(hwnd, &title, title.len))];
+            if (std.mem.eql(u16, actual, expected)) break;
+            // A startup modal loop can consume a posted key before the main
+            // keyboard handler sees it. Only empty search-start is idempotent.
+            // Never repeat Escape or a shortcut with external side effects.
+            if (enter and step == 25 and std.mem.eql(u16, actual, original) and c.IsWindowEnabled(hwnd) != 0) {
+                try reloadKey(hwnd, c.VK_F5);
+            }
+            c.Sleep(20);
+        } else {
+            var bytes: [384]u8 = undefined;
+            const n = std.unicode.utf16LeToUtf8(&bytes, actual) catch 0;
+            std.debug.print("key queue pid={d} entering={} base='{s}' actual='{s}' enabled={}\n", .{ pid, enter, restored, bytes[0..n], c.IsWindowEnabled(hwnd) != 0 });
+            return error.SearchTransitionTimeout;
+        }
+    }
+}
+
+fn expectResumed(pid: u32, hwnd: c.HWND, comptime phase: []const u8) !void {
+    const resumed = windowByTitle(pid, "resumed-2") catch |err| {
+        var title: [128]u16 = undefined;
+        var bytes: [384]u8 = undefined;
+        const n = c.GetWindowTextW(hwnd, &title, title.len);
+        const len = std.unicode.utf16LeToUtf8(&bytes, title[0..@intCast(n)]) catch 0;
+        std.debug.print("reload phase {s}, original window valid={}, title='{s}'\n", .{ phase, c.IsWindow(hwnd) != 0, bytes[0..len] });
+        return err;
+    };
+    if (resumed != hwnd) return error.WrongReloadWindow;
+}
+
 fn windowByTitle(pid: u32, comptime title: []const u8) !c.HWND {
     for (0..500) |_| {
         var previous: c.HWND = null;
@@ -182,6 +269,7 @@ fn windowByTitle(pid: u32, comptime title: []const u8) !c.HWND {
         }
         c.Sleep(20);
     }
+    std.debug.print("Timed out waiting for test title {s} in process {d}\n", .{ title, pid });
     return error.SharedTitleTimeout;
 }
 
@@ -249,6 +337,13 @@ fn inputTimeout() void {
     probeTimeout(8000);
 }
 
+// Each phase has its own blocking read and a separate deadline in the driver.
+// A slow OSC 99 exchange must not consume the wheel or keyboard input budget.
+fn keypadTimeout(progress: c.HANDLE) void {
+    while (c.WaitForSingleObject(progress, 8000) == c.WAIT_OBJECT_0) {}
+    c.ExitProcess(90);
+}
+
 fn probeTimeout(ms: u32) void {
     c.Sleep(ms);
     c.ExitProcess(90);
@@ -270,6 +365,7 @@ const Captures = struct {
 };
 
 fn expectSixel(hwnd: c.HWND, background: ?u32) !void {
+    try @import("desktop_state").requireVisible();
     const previous = c.SetThreadDpiAwarenessContext(c.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) orelse return error.DpiAwareness;
     defer _ = c.SetThreadDpiAwarenessContext(previous);
     const dc = c.GetDC(hwnd) orelse return error.NoWindowDC;
@@ -298,6 +394,7 @@ fn expectSixel(hwnd: c.HWND, background: ?u32) !void {
         c.Sleep(20);
     }
     std.debug.print("Sixel capture dpi={d} minimized={d} samples={x}/{x}\n", .{ c.GetDpiForWindow(hwnd), c.IsIconic(hwnd), c.GetPixel(target, 40, 5), c.GetPixel(target, 90, 5) });
+    try @import("desktop_state").requireVisible();
     return error.MissingSixel;
 }
 
@@ -410,9 +507,9 @@ fn modeProbe(resize: bool) noreturn {
             "\x1b]133;A\x07> \x1b]133;B\x07echo hi\r\n\x1b]133;C;cmdline_url=echo%20hi\x07hi\r\n\x1b]133;D;7\x07";
         if (c.WriteFile(output, shell.ptr, shell.len, &count, null) == 0 or count != shell.len) c.ExitProcess(119);
         expectModeReply(input, "ABC:echo hiD:7:null:probe-title:file:///D:/demo", .shell_events, 0, 120);
-        const settings = "\x1b[2;6r\x1b[1;31m\x1b[5 q\x1bP$qr\x1b\\\x1bP$qm\x1b\\\x1bP$q q\x1b\\\x1bP$qz\x1b\\\x1bP+q544e;6162637879;436f\x1b\\" ++
+        const settings = "\x1b[2;6r\x1b[1;31m\x1b[5 q\x1bP$qr\x1b\\\x1bP$qm\x1b\\\x1bP$q q\x1b\\\x1bP$qz\x1b\\\x1bP+q544e;6162637879;436f;5846;6277;7061697273;6e656c;6e616d65\x1b\\" ++
             "\x1b[>11u\x1b[?u\x1b[<u\x1b[?u\x1b[>4;2m\x1b[>0m\x1b[?4m\x1b[>4n\x1b[?4m\x1b[>q";
-        const reports = "\x1bP1$r2;6r\x1b\\\x1bP1$r0;1;31m\x1b\\\x1bP1$r5 q\x1b\\\x1bP0$r\x1b\\\x1bP1+r544e=787465726D\x1b\\\x1bP0+r6162637879\x1b\\\x1bP1+r436f=323536\x1b\\";
+        const reports = "\x1bP1$r2;6r\x1b\\\x1bP1$r0;1;31m\x1b\\\x1bP1$r5 q\x1b\\\x1bP0$r\x1b\\\x1bP1+r544e=787465726D\x1b\\\x1bP0+r6162637879\x1b\\\x1bP1+r436f=323536\x1b\\\x1bP1+r5846\x1b\\\x1bP1+r6277\x1b\\\x1bP1+r7061697273=3635353336\x1b\\\x1bP1+r6e656c=1B45\x1b\\\x1bP1+r6e616d65=787465726D\x1b\\";
         if (c.WriteFile(output, settings.ptr, settings.len, &count, null) == 0 or count != settings.len) c.ExitProcess(112);
         const modes = "\x1b[?11u\x1b[?0u\x1b[>4;2m\x1b[>4;1m\x1bP>|Termole(" ++ @import("metadata").version ++ ")\x1b\\";
         expectModeReply(input, reports ++ modes, .settings, 0, 113);
@@ -518,37 +615,193 @@ fn readReport(input: c.HANDLE, comptime prefix: []const u8, comptime n: usize, s
     c.ExitProcess(103);
 }
 
+fn checkSpawnKeys(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []const u8, pid: []const u8, server: u32) !void {
+    const probe = try std.Io.Dir.cwd().realPathFileAlloc(io, self, a);
+    const shell = try std.fmt.allocPrint(a, "shell=\"{s}\" --spawn-child", .{probe});
+    const report = try std.Io.Dir.cwd().realPathFileAlloc(io, "tests", a);
+    std.mem.replaceScalar(u8, report, '\\', '/');
+    for ([_]bool{ false, true }) |hosted| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(a);
+        try argv.append(a, exe);
+        if (hosted) try argv.appendSlice(a, &.{ "--client", pid });
+        try argv.appendSlice(a, &.{ "-D", "src", "-o", shell, "-o", "key-bindings.spawn-terminal=F6", "-o", "key-bindings.quit=F8", "--", probe, "--spawn-source", if (hosted) report else "-" });
+        var source = try std.process.spawn(io, .{ .argv = argv.items });
+        defer source.kill(io);
+        const owner = if (hosted) server else c.GetProcessId(source.id.?);
+        const parent = try windowByTitle(owner, "spawn-source-ready");
+        try reloadKey(parent, c.VK_F6);
+        const title = if (hosted) std.unicode.utf8ToUtf16LeStringLiteral("spawn-tests") else std.unicode.utf8ToUtf16LeStringLiteral("spawn-src");
+        const child = for (0..500) |_| {
+            if (c.FindWindowExW(null, null, std.unicode.utf8ToUtf16LeStringLiteral("Termole.Zig"), title)) |hwnd| break hwnd;
+            c.Sleep(20);
+        } else return error.SpawnWindowTimeout;
+        errdefer _ = c.PostMessageW(child, c.WM_CLOSE, 0, 0);
+        var child_owner: u32 = 0;
+        if (child == parent or c.GetWindowThreadProcessId(child, &child_owner) == 0 or (child_owner == owner) != hosted)
+            return error.SpawnWindowOwner;
+        try reloadKey(child, c.VK_F8);
+        _ = try windows(child_owner, if (hosted) 1 else 0);
+        if (try windowByTitle(owner, "spawn-source-ready") != parent or c.WaitForSingleObject(source.id.?, 0) != c.WAIT_TIMEOUT)
+            return error.SpawnParentClosed;
+        try reloadKey(parent, c.VK_F8);
+        if (c.WaitForSingleObject(source.id.?, 10000) != 0) return error.CloseTimeout;
+        _ = try source.wait(io);
+        _ = try windows(owner, 0);
+    }
+}
+
+fn checkWindowKeys(hwnd: c.HWND) !void {
+    const Mode = enum { normal, maximized, fullscreen, minimized };
+    var original: c.RECT = undefined;
+    var monitor = c.MONITORINFO{ .cbSize = @sizeOf(c.MONITORINFO) };
+    if (c.GetWindowRect(hwnd, &original) == 0 or
+        c.GetMonitorInfoW(c.MonitorFromWindow(hwnd, c.MONITOR_DEFAULTTONEAREST), &monitor) == 0)
+        return error.WindowGeometry;
+    for ([_]struct { u32, Mode }{
+        .{ c.VK_F6, .maximized },
+        .{ c.VK_F7, .fullscreen },
+        .{ c.VK_F7, .maximized },
+        .{ c.VK_F6, .normal },
+        .{ c.VK_F7, .fullscreen },
+        .{ c.VK_F6, .maximized },
+        .{ c.VK_F6, .normal },
+        .{ c.VK_F5, .minimized },
+        .{ 0, .normal },
+    }, 0..) |step, index| {
+        if (step[0] == 0) {
+            _ = c.SendMessageW(hwnd, c.WM_SYSCOMMAND, c.SC_RESTORE, 0);
+        } else try reloadKey(hwnd, step[0]);
+        for (0..250) |_| {
+            var bounds: c.RECT = undefined;
+            if (c.GetWindowRect(hwnd, &bounds) == 0) return error.WindowGeometry;
+            const framed = c.GetWindowLongW(hwnd, c.GWL_STYLE) & c.WS_SYSMENU != 0;
+            const matches = switch (step[1]) {
+                .normal => framed and c.IsIconic(hwnd) == 0 and c.IsZoomed(hwnd) == 0 and std.meta.eql(bounds, original),
+                .maximized => framed and c.IsZoomed(hwnd) != 0,
+                .fullscreen => !framed and std.meta.eql(bounds, monitor.rcMonitor),
+                .minimized => c.IsIconic(hwnd) != 0,
+            };
+            if (matches) break;
+            c.Sleep(20);
+        } else {
+            var bounds: c.RECT = undefined;
+            _ = c.GetWindowRect(hwnd, &bounds);
+            std.debug.print("step {d} key {d} expected {s} style={x} rect={any} monitor={any}\n", .{ index, step[0], @tagName(step[1]), c.GetWindowLongW(hwnd, c.GWL_STYLE), bounds, monitor.rcMonitor });
+            return error.WindowKeyTimeout;
+        }
+    }
+}
+
+fn checkLaunchGeometry(io: std.Io, a: std.mem.Allocator, exe: []const u8, pid: []const u8, server: u32) !void {
+    const previous = c.SetThreadDpiAwarenessContext(c.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) orelse return error.DpiAwareness;
+    defer _ = c.SetThreadDpiAwarenessContext(previous);
+    const dir = std.Io.Dir.cwd();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/geometry-{s}.toml", .{pid});
+    const file = try dir.createFile(io, path, .{ .exclusive = true });
+    defer dir.deleteFile(io, path) catch {};
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, "[main]\ninitial-window-size-pixels='643x359'\ninitial-window-mode='windowed'\n" ++
+            "[key-bindings]\nminimize='F5'\nmaximize='F6'\nfullscreen='F7'\nquit='F8'\n");
+    }
+    const config = try dir.realPathFileAlloc(io, path, a);
+    const Mode = enum { normal, maximized, fullscreen };
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    for ([_]bool{ false, true }) |hosted| for ([_]bool{ false, true }) |applet| {
+        for ([_]Mode{ .normal, .maximized, .fullscreen }) |mode| {
+            argv.clearRetainingCapacity();
+            try argv.append(a, exe);
+            if (hosted) try argv.appendSlice(a, &.{ "--client", pid });
+            try argv.appendSlice(a, &.{ "-c", config, "-T", "geometry-probe", "-o", "locked-title=true" });
+            // Opposite switches must leave the last requested mode in effect.
+            switch (mode) {
+                .normal => {},
+                .maximized => try argv.appendSlice(a, &.{ "-w", "671x373", "-F", "--maximized" }),
+                .fullscreen => try argv.appendSlice(a, &.{ "--window-size-pixels=671x373", "-m", "--fullscreen" }),
+            }
+            if (applet) try argv.append(a, "applet");
+            try argv.appendSlice(a, &.{ "--", "cmd.exe", "/d", "/q" });
+            var child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
+            defer child.kill(io);
+            const owner = if (hosted) server else c.GetProcessId(child.id.?);
+            const hwnd = try windows(owner, 1);
+            if (try windowByTitle(owner, "geometry-probe") != hwnd) return error.LaunchTitle;
+            const dpi = c.GetDpiForWindow(hwnd);
+            if (dpi == 0) return error.DpiAwareness;
+            if ((c.IsZoomed(hwnd) != 0) != (mode == .maximized)) return error.LaunchMaximized;
+            switch (mode) {
+                .normal => {},
+                .maximized => _ = c.SendMessageW(hwnd, c.WM_SYSCOMMAND, c.SC_RESTORE, 0),
+                .fullscreen => {
+                    var monitor = c.MONITORINFO{ .cbSize = @sizeOf(c.MONITORINFO) };
+                    var bounds: c.RECT = undefined;
+                    if (c.GetMonitorInfoW(c.MonitorFromWindow(hwnd, c.MONITOR_DEFAULTTONEAREST), &monitor) == 0 or
+                        c.GetWindowRect(hwnd, &bounds) == 0 or !std.meta.eql(bounds, monitor.rcMonitor) or
+                        c.GetWindowLongW(hwnd, c.GWL_STYLE) & c.WS_SYSMENU != 0) return error.LaunchFullscreen;
+                    _ = c.SendMessageW(hwnd, c.WM_SYSCOMMAND, 0x130, 0);
+                },
+            }
+            const width = c.MulDiv(if (mode == .normal) 643 else 671, @intCast(dpi), 96);
+            const height = c.MulDiv(if (mode == .normal) 359 else 373, @intCast(dpi), 96);
+            var client: c.RECT = undefined;
+            if (c.GetClientRect(hwnd, &client) == 0) return error.WindowGeometry;
+            if (c.IsZoomed(hwnd) != 0 or client.right != width or client.bottom != height) {
+                std.debug.print("launch {s} hosted={} applet={} dpi={d} expected={d}x{d} client={d}x{d}\n", .{ @tagName(mode), hosted, applet, dpi, width, height, client.right, client.bottom });
+                return error.LaunchPixels;
+            }
+            if (mode == .normal) {
+                try checkWindowKeys(hwnd);
+                try reloadKey(hwnd, c.VK_F8);
+            } else if (c.PostMessageW(hwnd, c.WM_CLOSE, 0, 0) == 0) return error.CloseTimeout;
+            if (c.WaitForSingleObject(child.id.?, 10000) != 0) return error.CloseTimeout;
+            _ = try child.wait(io);
+            _ = try windows(owner, 0);
+        }
+    };
+}
+
 // Read the process handle directly so a test runner's exit-code type cannot
 // truncate high bits or reinterpret STILL_ACTIVE after the process signals.
 fn checkExitCodes(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8) !void {
     for ([_]bool{ false, true }) |hosted| {
-        for ([_]bool{ false, true }) |applet| {
+        for ([_]bool{ false, true }) |applet| for ([_]bool{ false, true }) |custom| {
             const status: u32 = if (applet) 0x81234567 else if (hosted) 259 else 0;
             var buf: [16]u8 = undefined;
             const value = try std.fmt.bufPrint(&buf, "{d}", .{status});
-            var argv: [10][]const u8 = undefined;
+            var argv: [15][]const u8 = undefined;
             var count: usize = 1;
             argv[0] = exe;
             if (hosted) {
                 argv[count..][0..2].* = .{ "--client", pid };
                 count += 2;
             }
+            if (custom) {
+                argv[count..][0..4].* = .{ "-D", "tests", "-W", "55x12" };
+                count += 4;
+            }
             if (applet) {
                 argv[count..][0..2].* = .{ "applet", "--stderr" };
                 count += 2;
             }
             argv[count..][0..5].* = .{ "--", self, "--exit-probe", value, if (applet) "pipes" else "console" };
-            var child = try std.process.spawn(io, .{ .argv = argv[0 .. count + 5], .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
+            count += 5;
+            if (custom) {
+                argv[count] = "custom";
+                count += 1;
+            }
+            var child = try std.process.spawn(io, .{ .argv = argv[0..count], .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
             defer child.kill(io);
             if (c.WaitForSingleObject(child.id.?, 10000) != c.WAIT_OBJECT_0) return error.ExitProbeTimeout;
             var actual: u32 = 0;
             if (c.GetExitCodeProcess(child.id.?, &actual) == 0 or actual != status) return error.ExitProbeStatus;
             if (applet) {
-                try expectStream(io, child.stdout.?, "\xff\x00\x80");
-                try expectStream(io, child.stderr.?, "diagnostic");
+                try expectStream(@src().line, io, child.stdout.?, "\xff\x00\x80");
+                try expectStream(@src().line, io, child.stderr.?, "diagnostic");
             }
             _ = try child.wait(io);
-        }
+        };
     }
 }
 
@@ -559,6 +812,14 @@ const byte_range = blk: {
 };
 
 // The caller's streams and the interactive console must remain independent.
+const eof_marker = "~Termole-EOF~";
+
+fn postEofMarker(hwnd: c.HWND) !void {
+    for (eof_marker) |byte| {
+        if (c.PostMessageW(hwnd, c.WM_CHAR, byte, 1) == 0) return error.PostEofMarker;
+    }
+}
+
 fn eofProbe(io: std.Io, redirect: bool) !void {
     // The redirected case includes three reloads and four title handshakes.
     // The parent still enforces a separate timeout on every operation.
@@ -584,15 +845,36 @@ fn eofProbe(io: std.Io, redirect: bool) !void {
     if (c.SetConsoleMode(keyboard, c.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0 or c.SetConsoleMode(display, c.ENABLE_PROCESSED_OUTPUT | c.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) return error.ConsoleMode;
     var initial: c.CONSOLE_SCREEN_BUFFER_INFO = undefined;
     if (c.GetConsoleScreenBufferInfo(display, &initial) == 0) return error.ConsoleSize;
-    const prompt = "\x1b[?25l\x1b[H\x1bP7;1q#1;2;100;0;0!100~$#2;2;0;0;100!50~\x1b\\\x1b[3;1HRELOAD-MARK\x1b]2;applet-after-eof\x07";
+    // Only input after the ready title belongs to this interaction. Drop
+    // console events queued while the window was first being shown.
+    if (c.FlushConsoleInputBuffer(keyboard) == 0) return error.FlushKeyboard;
+    // A console flush cannot drain WM_CHAR messages or writes in transit.
+    // Fence the same HWND -> ConPTY path before checking any protocol bytes.
+    const gate = "\x1b]2;applet-input-gate\x07";
     var size: u32 = 0;
+    if (c.WriteFile(display, gate, gate.len, &size, null) == 0 or size != gate.len) return error.PromptFailed;
+    var matched: usize = 0;
+    for (0..buf.len + eof_marker.len) |_| {
+        if (c.ReadFile(keyboard, &buf, 1, &size, null) == 0 or size != 1) return error.ReadEofMarker;
+        matched = if (buf[0] == eof_marker[matched]) matched + 1 else @intFromBool(buf[0] == eof_marker[0]);
+        if (matched == eof_marker.len) break;
+    } else return error.MissingEofMarker;
+    const prompt = "\x1b[?25l\x1b[H\x1bP7;1q#1;2;100;0;0!100~$#2;2;0;0;100!50~\x1b\\\x1b[3;1HRELOAD-MARK\x1bP+q5846\x1b\\";
     if (c.WriteFile(display, prompt, prompt.len, &size, null) == 0 or size != prompt.len) return error.PromptFailed;
-    if (c.ReadFile(keyboard, &buf, 1, &size, null) == 0 or size != 1 or buf[0] != 'k') return error.KeyAfterEof;
+    // ConPTY may forward titles ahead of the preceding Sixel and text.
+    expectModeReply(keyboard, "\x1bP1+r5846\x1b\\", null, 0, 96);
+    const ready = "\x1b]2;applet-after-eof\x07";
+    if (c.WriteFile(display, ready, ready.len, &size, null) == 0 or size != ready.len) c.ExitProcess(97);
+    // In terminal mode stderr goes to the window, so expose the failure
+    // stage through the process status as well.
+    if (c.ReadFile(keyboard, &buf, 1, &size, null) == 0 or size != 1) c.ExitProcess(91);
+    if (buf[0] != 'k') c.ExitProcess(0x5c00 | @as(u32, buf[0]));
     const cols: i16 = if (redirect) 64 else 80;
     const rows: i16 = if (redirect) 14 else 16;
     var current: c.CONSOLE_SCREEN_BUFFER_INFO = undefined;
-    if (c.GetConsoleScreenBufferInfo(display, &current) == 0 or initial.dwSize.X != cols or initial.dwSize.Y != rows or
-        !std.meta.eql(initial.dwSize, current.dwSize)) return error.AppletGridMismatch;
+    if (c.GetConsoleScreenBufferInfo(display, &current) == 0) c.ExitProcess(93);
+    if (initial.dwSize.X != cols or initial.dwSize.Y != rows) c.ExitProcess(94);
+    if (!std.meta.eql(initial.dwSize, current.dwSize)) c.ExitProcess(95);
     try output.writeStreamingAll(io, "\xffk\x00");
     c.ExitProcess(52);
 }
@@ -610,8 +892,53 @@ fn expectStage(hwnd: c.HWND, pid: u32, phase: ReloadPhase, expected: usize) !voi
         return error.StageReload;
 }
 
+fn isolateProbeInput(hwnd: c.HWND) !void {
+    // Keep physical desktop input out of scripted key sequences. Explicit
+    // PostMessage traffic still reaches the normal terminal message loop.
+    _ = c.EnableWindow(hwnd, 0);
+    if (c.IsWindowEnabled(hwnd) != 0) return error.ProbeInputIsolation;
+}
+
 fn reloadKey(hwnd: c.HWND, key: u32) !void {
-    if (c.PostMessageW(hwnd, c.WM_KEYDOWN, key, 1) == 0 or c.PostMessageW(hwnd, c.WM_KEYUP, key, 0xc0000001) == 0) return error.ReloadKey;
+    // PostMessage supplies a key, not a keyboard-state snapshot. Do not
+    // turn a bare test shortcut into a modified one on an active desktop.
+    for (0..250) |_| {
+        if (c.GetAsyncKeyState(c.VK_CONTROL) >= 0 and c.GetAsyncKeyState(c.VK_SHIFT) >= 0 and
+            c.GetAsyncKeyState(c.VK_MENU) >= 0 and c.GetAsyncKeyState(c.VK_LWIN) >= 0 and
+            c.GetAsyncKeyState(c.VK_RWIN) >= 0) break;
+        c.Sleep(20);
+    } else return error.ModifierHeld;
+    const layout = c.GetKeyboardLayout(c.GetWindowThreadProcessId(hwnd, null));
+    const scan: isize = @intCast(c.MapVirtualKeyExW(key, c.MAPVK_VK_TO_VSC, layout) & 0xff);
+    const bits = (scan << 16) | 1;
+    if (c.PostMessageW(hwnd, c.WM_KEYDOWN, key, bits) == 0 or c.PostMessageW(hwnd, c.WM_KEYUP, key, bits | 0xc0000000) == 0) return error.ReloadKey;
+}
+
+fn waitAppletTitle(hwnd: c.HWND, process: c.HANDLE, hosted: bool, redirect: bool, comptime title: []const u8) !void {
+    const expected = std.unicode.utf8ToUtf16LeStringLiteral(title);
+    var text: [128]u16 = undefined;
+    var stage: []const u16 = &.{};
+    errdefer {
+        var code: u32 = 0;
+        _ = c.GetExitCodeProcess(process, &code);
+        std.debug.print("Applet hosted={} redirect={} expected={s} last={f} exit=0x{x} window={}\n", .{
+            hosted, redirect, title, std.unicode.fmtUtf16Le(stage), code, c.IsWindow(hwnd) != 0,
+        });
+    }
+    // The client may exit while its shared Server stays alive. Watch the
+    // client handle and the original HWND, not all windows of the Server.
+    for (0..500) |_| {
+        const len: usize = @intCast(c.GetWindowTextW(hwnd, &text, text.len));
+        stage = text[0..len];
+        if (std.mem.eql(u16, stage, expected)) return;
+        switch (c.WaitForSingleObject(process, 20)) {
+            0 => return error.AppletExitedBeforeTitle,
+            c.WAIT_TIMEOUT => {},
+            else => return error.AppletWaitFailed,
+        }
+        if (c.IsWindow(hwnd) == 0) return error.AppletWindowClosed;
+    }
+    return error.SharedTitleTimeout;
 }
 
 fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []const u8, pid: []const u8, server_id: u32, captures: *Captures) !void {
@@ -636,10 +963,11 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
                     \\  if (termole.sharedGet("test/applet-replaced")) termole.send("x");
                     \\}, 10);
                     \\termole.on("reload", () => termole.send("x"));
-                    \\termole.bind("F8", () => setTimeout(() => {
+                    \\termole.bind("F8", () => {
                     \\  termole.set("main.locked-title", true);
-                    \\  termole.set("main.title", "old-realm-live");
-                    \\}, 10));
+                    \\  termole.set("main.title", "old-realm-key");
+                    \\  setTimeout(() => termole.set("main.title", "old-realm-live"), 10);
+                    \\});
                 });
                 argv[n..][0..6].* = .{ "--script", script, "-o", "key-bindings.reload-config=F6", "-W", "64x14" };
                 n += 6;
@@ -654,20 +982,31 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
             var child = try std.process.spawn(io, .{ .argv = argv[0 .. n + 4], .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
             defer child.kill(io);
             const owner = if (hosted) server_id else c.GetProcessId(child.id.?);
+            errdefer if (child.id) |process| {
+                var code: u32 = 0;
+                if (c.GetExitCodeProcess(process, &code) != 0)
+                    std.debug.print("Applet probe hosted={} redirect={} exit=0x{x}\n", .{ hosted, redirect, code });
+            };
+            // Keep the child blocked on its very first read until input is
+            // isolated, including during the binary round trip before EOF.
+            const hwnd = try windows(owner, 1);
+            try isolateProbeInput(hwnd);
             try child.stdin.?.writeStreamingAll(io, &byte_range);
-            try expectLivePrefix(io, child.stdout.?, &byte_range);
-            if (redirect) try expectLivePrefix(io, child.stderr.?, "\x00diag\xff");
+            try expectLivePrefix(@src().line, io, child.stdout.?, &byte_range);
+            if (redirect) try expectLivePrefix(@src().line, io, child.stderr.?, "\x00diag\xff");
+            if (c.IsWindowEnabled(hwnd) != 0) return error.ProbeInputIsolation;
             child.stdin.?.close(io);
             child.stdin = null;
-            try waitTitle(owner, "applet-after-eof");
-            const hwnd = try windows(owner, 1);
+            try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "applet-input-gate");
+            try postEofMarker(hwnd);
+            try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "applet-after-eof");
             captures.check(hwnd, if (hosted) "hosted EOF" else "standalone EOF", null);
             if (redirect) {
                 try dir.writeFile(io, .{ .sub_path = script, .data = "throw Error('rejected applet');" });
                 try expectRejectedReload(io, exe, try std.fmt.allocPrint(a, "{d}", .{owner}));
-                try expectLivePrefix(io, child.stderr.?, "termole: reload failed (ScriptEvaluation: rejected applet)\n");
+                try expectLivePrefix(@src().line, io, child.stderr.?, "termole: reload failed (ScriptEvaluation: rejected applet)\n");
                 try reloadKey(hwnd, c.VK_F8);
-                try waitTitle(owner, "old-realm-live");
+                try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "old-realm-live");
                 try dir.writeFile(io, .{ .sub_path = script, .data =
                     \\termole.set("main.locked-title", true);
                     \\let reloads = 0;
@@ -681,7 +1020,7 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
                     \\termole.bind("F7", () => termole.reload());
                 });
                 try reloadKey(hwnd, c.VK_F6);
-                try waitTitle(owner, "shortcut-reloaded");
+                try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "shortcut-reloaded");
                 try dir.writeFile(io, .{ .sub_path = script, .data =
                     \\termole.set("main.locked-title", true);
                     \\termole.on("reload", () => {
@@ -693,14 +1032,25 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
                     \\});
                 });
                 try reloadKey(hwnd, c.VK_F7);
-                try waitTitle(owner, "script-reloaded");
+                try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "script-reloaded");
                 if (try windows(owner, 1) != hwnd) return error.AppletWindowReplaced;
                 captures.check(hwnd, if (hosted) "hosted reload" else "standalone reload", null);
                 try reloadKey(hwnd, c.VK_F8);
-            } else if (c.PostMessageW(hwnd, c.WM_CHAR, 'k', 1) == 0) return error.PostEofInput;
+            } else {
+                if (c.IsWindowEnabled(hwnd) != 0) return error.ProbeInputIsolation;
+                if (c.PostMessageW(hwnd, c.WM_CHAR, 'k', 1) == 0) {
+                    std.debug.print("EOF key post failed: win32={d} window={}\n", .{ c.GetLastError(), c.IsWindow(hwnd) != 0 });
+                    return error.PostEofInput;
+                }
+            }
             if (c.WaitForSingleObject(child.id.?, 10000) != 0) return error.EofInteractionTimeout;
-            try expectStream(io, child.stdout.?, "\xffk\x00");
-            try expectStream(io, child.stderr.?, "");
+            expectStream(@src().line, io, child.stdout.?, "\xffk\x00") catch |err| {
+                var code: u32 = 0;
+                _ = c.GetExitCodeProcess(child.id.?, &code);
+                std.debug.print("EOF probe hosted={} redirect={} exit=0x{x}\n", .{ hosted, redirect, code });
+                return err;
+            };
+            try expectStream(@src().line, io, child.stderr.?, "");
             const status = try child.wait(io);
             if (status != .exited or status.exited != 52) return error.EofInteractionStatus;
             _ = try windows(owner, 0);
@@ -709,12 +1059,13 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
 }
 
 fn waitBytes(file: std.Io.File, minimum: usize) !void {
+    var n: u32 = 0;
     for (0..500) |_| {
-        var n: u32 = 0;
         if (c.PeekNamedPipe(file.handle, null, 0, null, &n, null) == 0) return error.ProbePipeClosed;
         if (n >= minimum) return;
         c.Sleep(10);
     }
+    std.debug.print("Pipe timeout: {d}/{d} bytes available\n", .{ n, minimum });
     return error.ProbePipeTimeout;
 }
 
@@ -737,9 +1088,9 @@ fn awaitGate(expected: u32) !void {
 fn blockedCaller(io: std.Io, exe: []const u8, self: []const u8, target: []const u8, mode: []const u8) !void {
     const hosted = !std.mem.eql(u8, target, "standalone");
     const args: []const []const u8 = if (hosted)
-        &.{ exe, "--client", target, "-o", "key-bindings.show-urls-launch=F6", "applet", "--", self, "--blocked-output", mode }
+        &.{ exe, "--client", target, "-o", "key-bindings.search-start=F5", "-o", "key-bindings.show-urls-launch=F6", "-o", "url.label-letters=12", "applet", "--", self, "--blocked-output", mode }
     else
-        &.{ exe, "-o", "key-bindings.show-urls-launch=F6", "applet", "--", self, "--blocked-output", mode };
+        &.{ exe, "-o", "key-bindings.search-start=F5", "-o", "key-bindings.show-urls-launch=F6", "-o", "url.label-letters=12", "applet", "--", self, "--blocked-output", mode };
     var client = try std.process.spawn(io, .{ .argv = args, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
     defer client.kill(io);
     const task = try readPid(client.stdout.?);
@@ -809,8 +1160,7 @@ fn enterSystemLoop(hwnd: c.HWND, menu: bool) !void {
 // Start a second Applet while the first has a full stdout pipe and an open
 // confirmation dialog. Its own client must stay usable across peer teardown.
 fn checkSibling(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, server_id: u32, blocked: c.HWND, caller: *Child, client: c.HANDLE, task: c.HANDLE) !void {
-    const prompt = c.GetWindow(blocked, c.GW_ENABLEDPOPUP);
-    if (prompt == null or prompt == blocked) return error.MissingModalPrompt;
+    const prompt = try waitLinkPrompt(blocked);
     var sibling = try std.process.spawn(io, .{
         .argv = &.{ exe, "--client", pid, "-W", "64x14", "applet", "--stderr", "--", self, "--eof-probe", "redirect" },
         .stdin = .pipe,
@@ -819,14 +1169,15 @@ fn checkSibling(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, 
     });
     defer sibling.kill(io);
     try sibling.stdin.?.writeStreamingAll(io, &byte_range);
-    try expectLivePrefix(io, sibling.stdout.?, &byte_range);
-    try expectLivePrefix(io, sibling.stderr.?, "\x00diag\xff");
+    try expectLivePrefix(@src().line, io, sibling.stdout.?, &byte_range);
+    try expectLivePrefix(@src().line, io, sibling.stderr.?, "\x00diag\xff");
     sibling.stdin.?.close(io);
     sibling.stdin = null;
+    try postEofMarker(try windowByTitle(server_id, "applet-input-gate"));
     const hwnd = try windowByTitle(server_id, "applet-after-eof");
     _ = try windows(server_id, 2);
     if (hwnd == blocked or c.IsWindowEnabled(hwnd) == 0 or c.IsWindowEnabled(blocked) != 0 or
-        c.GetWindow(blocked, c.GW_ENABLEDPOPUP) != prompt or
+        try waitLinkPrompt(blocked) != prompt or
         c.WaitForSingleObject(task, 0) != c.WAIT_TIMEOUT) return error.ModalIsolationFailed;
 
     const stop: u32 = 1;
@@ -846,29 +1197,258 @@ fn checkSibling(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, 
 
     if (c.PostMessageW(hwnd, c.WM_CHAR, 'k', 1) == 0) return error.PostEofInput;
     if (c.WaitForSingleObject(sibling.id.?, 10000) != 0) return error.SiblingTimeout;
-    try expectStream(io, sibling.stdout.?, "\xffk\x00");
-    try expectStream(io, sibling.stderr.?, "");
+    try expectStream(@src().line, io, sibling.stdout.?, "\xffk\x00");
+    try expectStream(@src().line, io, sibling.stderr.?, "");
     const status = try sibling.wait(io);
     if (status != .exited or status.exited != 52) return error.SiblingStatus;
 }
 
-fn openLinkPrompt(hwnd: c.HWND) !c.HWND {
-    for ([_]usize{ c.VK_F6, 'S' }) |key| {
-        if (c.PostMessageW(hwnd, c.WM_KEYDOWN, key, 1) == 0 or
-            c.PostMessageW(hwnd, c.WM_KEYUP, key, 0xc0000001) == 0) return error.ModalKeyFailed;
-    }
+fn openLinkPrompt(hwnd: c.HWND, label: u32) !c.HWND {
+    try reloadKey(hwnd, c.VK_F6);
+    try reloadKey(hwnd, label);
+    return waitLinkPrompt(hwnd);
+}
+
+fn blockedLinkPrompt(owner: u32, hwnd: c.HWND) !c.HWND {
+    try checkKeyQueue(owner, hwnd, "blocked-modal-ready");
+    // VK_S may translate to a different label on a non-US layout.
+    const popup = try openLinkPrompt(hwnd, '1');
+    var title: [128]u16 = undefined;
+    const n = c.GetWindowTextW(popup, &title, title.len);
+    if (n <= 0 or !std.mem.eql(u16, title[0..@intCast(n)], std.unicode.utf8ToUtf16LeStringLiteral("Termole — Open this URL?"))) return error.WrongPrompt;
+    return popup;
+}
+
+fn waitLinkPrompt(hwnd: c.HWND) !c.HWND {
+    const owner_thread = c.GetWindowThreadProcessId(hwnd, null);
     for (0..250) |_| {
-        const popup = c.GetWindow(hwnd, c.GW_ENABLEDPOPUP);
-        if (popup != null and popup != hwnd and c.GetWindow(popup, c.GW_OWNER) == hwnd and c.IsWindowEnabled(hwnd) == 0) return popup;
+        if (c.IsWindow(hwnd) == 0) return error.PromptOwnerClosed;
+        var popup = c.GetWindow(hwnd, c.GW_ENABLEDPOPUP);
+        if (popup == null or popup == hwnd) popup = c.GetLastActivePopup(hwnd);
+        if (popup != null and popup != hwnd and c.GetWindow(popup, c.GW_OWNER) == hwnd and
+            c.GetWindowThreadProcessId(popup, null) == owner_thread and c.IsWindowVisible(popup) != 0 and
+            c.IsWindowEnabled(popup) != 0 and c.IsWindowEnabled(hwnd) == 0) return popup;
         c.Sleep(20);
     }
+    std.debug.print("URL prompt timed out, owner enabled={} visible={} foreground={}\n", .{
+        c.IsWindowEnabled(hwnd) != 0, c.IsWindowVisible(hwnd) != 0, c.GetForegroundWindow() == hwnd,
+    });
     return error.MissingModalPrompt;
+}
+
+fn checkDiscovery(io: std.Io, a: std.mem.Allocator, exe: []const u8, profile: []const u8, id: u32, pid: []const u8) !void {
+    const dir = std.Io.Dir.cwd();
+    const app = try dir.realPathFileAlloc(io, exe, a);
+    const folder = try std.fs.path.join(a, &.{ profile, "Termole" });
+    const config = try std.fs.path.join(a, &.{ folder, "termole.toml" });
+    const script = try std.fs.path.join(a, &.{ folder, "init.js" });
+    const decoy = try std.fs.path.join(a, &.{ profile, "termole.toml" });
+    const explicit = try std.fs.path.join(a, &.{ profile, "explicit.toml" });
+    var vars = try (std.process.Environ{ .block = .global }).createMap(a);
+    try vars.put("APPDATA", profile);
+    try dir.writeFile(io, .{ .sub_path = decoy, .data = "broken = [" });
+    defer dir.deleteFile(io, decoy) catch {};
+    try dir.writeFile(io, .{ .sub_path = explicit, .data = "[main]\ntitle='explicit'" });
+    defer dir.deleteFile(io, explicit) catch {};
+    try dir.createDir(io, folder, .default_dir);
+    defer dir.deleteDir(io, folder) catch {};
+    try dir.writeFile(io, .{ .sub_path = script, .data = "throw Error('must be explicit')" });
+    defer dir.deleteFile(io, script) catch {};
+    defer dir.deleteFile(io, config) catch {};
+    for ([_][]const []const u8{
+        &.{ app, "-C" },
+        &.{ app, "-C" },
+        &.{ app, "-C", "-c", "explicit.toml" },
+        &.{ app, "-C", "--config=missing.toml" },
+        &.{ app, "-C" },
+        &.{ app, "-C", "--script", script },
+    }, [_]u8{ 0, 230, 0, 230, 0, 230 }, 0..) |argv, expected, i| {
+        if (i == 1) try dir.writeFile(io, .{ .sub_path = config, .data = "broken = [" });
+        if (i == 4) try dir.writeFile(io, .{ .sub_path = config, .data = "[main]\nlocked-title=true\ntitle='discovery-active'" });
+        var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = &vars, .cwd = .{ .path = profile }, .stderr = .ignore });
+        defer child.kill(io);
+        if (c.WaitForSingleObject(child.id.?, 10000) != 0) return error.DiscoveryTimeout;
+        const status = try child.wait(io);
+        if (status != .exited or status.exited != expected) {
+            std.debug.print("profile check {d}: {any}\n", .{ i, status });
+            return error.DiscoveryStatus;
+        }
+    }
+    // The client has a different APPDATA. -E only changes child processes.
+    var client = try std.process.spawn(io, .{ .argv = &.{ app, "--client", pid, "-E", "--", "cmd.exe", "/d", "/q" }, .stderr = .pipe });
+    defer client.kill(io);
+    const hwnd = try windowByTitle(id, "discovery-active");
+    try dir.deleteFile(io, config);
+    try expectRejectedReload(io, app, pid);
+    if (try windowByTitle(id, "discovery-active") != hwnd) return error.DiscoverySessionLost;
+    try dir.writeFile(io, .{ .sub_path = config, .data = "[main]\nlocked-title=true\ntitle='discovery-updated'" });
+    var reload = try std.process.spawn(io, .{ .argv = &.{ app, "reload", pid } });
+    defer reload.kill(io);
+    if (c.WaitForSingleObject(reload.id.?, 10000) != 0) return error.ReloadTimeout;
+    const result = try reload.wait(io);
+    if (result != .exited or result.exited != 0 or try windowByTitle(id, "discovery-updated") != hwnd) return error.DiscoveryReload;
+    client.kill(io);
+    _ = try windows(id, 0);
+}
+
+fn checkClientOptions(io: std.Io, a: std.mem.Allocator, exe: []const u8, probe: []const u8, id: u32, pid: []const u8) !void {
+    var vars = try (std.process.Environ{ .block = .global }).createMap(a);
+    try vars.put("TERMOLE_CLIENT_MARK", "第一=one");
+    try vars.put("TERMOLE_OVERRIDE", "client");
+    var detached = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "-E", "-N", "--", probe, "--env-window" }, .environ_map = &vars });
+    defer detached.kill(io);
+    if (c.WaitForSingleObject(detached.id.?, 10000) != 0) return error.ClientWaited;
+    const status = try detached.wait(io);
+    if (status != .exited or status.exited != 0) return error.ClientStartup;
+    const hwnd = try windowByTitle(id, "client-environment-ready");
+    try vars.put("TERMOLE_CLIENT_MARK", "second");
+    const dir = std.Io.Dir.cwd();
+    const config = try std.fmt.allocPrint(a, ".zig-cache/client-env-{s}.toml", .{pid});
+    const script = try std.fmt.allocPrint(a, ".zig-cache/client-env-{s}.js", .{pid});
+    const toml = try dir.createFile(io, config, .{ .exclusive = true });
+    toml.close(io);
+    defer dir.deleteFile(io, config) catch {};
+    const js = try dir.createFile(io, script, .{ .exclusive = true });
+    js.close(io);
+    defer dir.deleteFile(io, script) catch {};
+    try dir.writeFile(io, .{ .sub_path = config, .data =
+        \\[environment]
+        \\termole_override='config'
+        \\TERMOLE_FROM_SCRIPT='base'
+        \\TERMOLE_EMPTY=''
+        \\TERMOLE_VALUE='中文=a=b'
+    });
+    try dir.writeFile(io, .{ .sub_path = script, .data = "termole.set('environment.TERMOLE_FROM_SCRIPT', 'script');" });
+    try vars.put("TERMOLE_FROM_SCRIPT", "client");
+    try vars.put("TERMOLE_EMPTY", "nonempty");
+    for ([_]bool{ true, false }) |forward| {
+        const prefix = [_][]const u8{ exe, "--client", pid };
+        const rest = [_][]const u8{ "-c", config, "--script", script, "applet", "--stderr", "--", probe, "--env-stream" };
+        const normal = prefix ++ rest;
+        const custom = prefix ++ [_][]const u8{"--client-environment"} ++ rest;
+        var child = try std.process.spawn(io, .{ .argv = if (forward) &custom else &normal, .environ_map = &vars, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
+        defer child.kill(io);
+        if (c.WaitForSingleObject(child.id.?, 10000) != 0) return error.ClientTimeout;
+        try expectStream(@src().line, io, child.stdout.?, if (forward) "second|config|absent|script||中文=a=b" else "server|config|server-only|script||中文=a=b");
+        try expectStream(@src().line, io, child.stderr.?, "");
+        const result = try child.wait(io);
+        if (result != .exited or result.exited != 37) return error.AppletStatus;
+        if (try windows(id, 1) != hwnd) return error.ClientIsolation;
+    }
+    if (c.PostMessageW(hwnd, c.WM_CLOSE, 0, 0) == 0) return error.CloseTimeout;
+    _ = try windows(id, 0);
+    for ([_][]const []const u8{
+        &.{ exe, "--client", pid, "--no-wait", "--", "termole-missing-program-18b77.exe" },
+        &.{ exe, "--client", pid, "-N", "applet", "--", probe },
+        &.{ exe, "-N", "--", probe },
+        &.{ exe, "-E", "--", probe },
+    }, [_]u8{ 1, 2, 2, 2 }) |argv, expected| {
+        var child = try std.process.spawn(io, .{ .argv = argv, .stderr = .ignore });
+        defer child.kill(io);
+        if (c.WaitForSingleObject(child.id.?, 10000) != 0) return error.ClientTimeout;
+        const result = try child.wait(io);
+        if (result != .exited or result.exited != expected) return error.UnexpectedClientStatus;
+    }
+}
+
+const test_uri = "https://example.invalid/中文?a=1&b=%20#xyz";
+
+fn checkUrlLaunch(io: std.Io, a: std.mem.Allocator, exe: []const u8, probe: []const u8, pid: []const u8) !void {
+    const dir = std.Io.Dir.cwd();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/url launch-{s}.txt", .{pid});
+    const marker = try dir.createFile(io, path, .{ .exclusive = true });
+    marker.close(io);
+    defer dir.deleteFile(io, path) catch {};
+    const target = try dir.realPathFileAlloc(io, path, a);
+    const config = try std.fmt.allocPrint(a, ".zig-cache/url-{s}.toml", .{pid});
+    const file = try dir.createFile(io, config, .{ .exclusive = true });
+    file.close(io);
+    defer dir.deleteFile(io, config) catch {};
+    const launch = try std.fmt.allocPrint(a,
+        \\[key-bindings]
+        \\regex-launch = ['[issue] F8 F9', '[hash] F10']
+        \\['regex:issue']
+        \\regex = 'id:([A-Z]+ [0-9]+)'
+        \\launch = '"{s}" --regex-sink "{s}" issue ${{match}}'
+        \\['regex:hash']
+        \\regex = 'rev:([0-9a-f]+)'
+        \\launch = '"{s}" --regex-sink "{s}" hash ${{match}}'
+        \\[url]
+        \\launch = '"{s}" --url-sink "{s}" ${{url}}'
+    , .{ probe, target, probe, target, probe, target });
+    try dir.writeFile(io, .{ .sub_path = config, .data = launch });
+    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "--hold", "-c", config, "-o", "key-bindings.show-urls-launch=F6", "-o", "key-bindings.show-urls-persistent=F7", "--", probe, "--url-source" }, .stderr = .pipe });
+    defer child.kill(io);
+    const hwnd = try windowByTitle(c.GetProcessId(child.id.?), "url-launch-ready");
+    const target_pid = try std.fmt.allocPrint(a, "{d}", .{c.GetProcessId(child.id.?)});
+    // Pick an unshifted punctuation key on the active layout, not a US VK.
+    const layout = c.GetKeyboardLayout(c.GetWindowThreadProcessId(hwnd, null));
+    const punctuation = for (".,;/-=[]") |ch| {
+        const mapped = c.VkKeyScanExW(ch, layout);
+        if (mapped >= 0 and mapped <= 255) break .{ .letter = ch, .vk = @as(u32, @intCast(mapped)) };
+    } else return error.MissingPunctuationKey;
+    for (0..9) |i| {
+        errdefer std.debug.print("URL/regex launch case {d} failed\n", .{i});
+        if (i == 1) {
+            try dir.writeFile(io, .{ .sub_path = config, .data = "[url]\nlaunch='invalid.exe'" });
+            try expectRejectedReload(io, exe, target_pid);
+            try expectLivePrefix(@src().line, io, child.stderr.?, "termole: reload failed (InvalidCommand)\n");
+            try dir.writeFile(io, .{ .sub_path = config, .data = launch });
+        }
+        const popup = if (i >= 5) blk: {
+            if (i == 5) try reloadKey(hwnd, c.VK_ESCAPE); // leave persistent URL mode
+            const keys = [_]u32{ c.VK_F8, c.VK_F9, c.VK_F10, c.VK_F8 };
+            try reloadKey(hwnd, keys[i - 5]);
+            try reloadKey(hwnd, punctuation.vk);
+            break :blk try waitLinkPrompt(hwnd);
+        } else if (i == 2) blk: {
+            if (c.PostMessageW(hwnd, c.WM_LBUTTONDOWN, c.MK_CONTROL | c.MK_SHIFT | c.MK_LBUTTON, 12 * 65536 + 20) == 0) return error.MousePost;
+            if (c.PostMessageW(hwnd, c.WM_LBUTTONUP, c.MK_CONTROL | c.MK_SHIFT, 12 * 65536 + 20) == 0) return error.MousePost;
+            break :blk try waitLinkPrompt(hwnd);
+        } else if (i >= 3) blk: {
+            if (i == 3) {
+                const updated = try std.fmt.allocPrint(a, "{s}\nlabel-letters='{c}äé'", .{ launch, punctuation.letter });
+                try dir.writeFile(io, .{ .sub_path = config, .data = updated });
+                var refresh = try std.process.spawn(io, .{ .argv = &.{ exe, "reload", target_pid } });
+                defer refresh.kill(io);
+                if (c.WaitForSingleObject(refresh.id.?, 10000) != 0) return error.ReloadTimeout;
+                const status = try refresh.wait(io);
+                if (status != .exited or status.exited != 0) return error.ReloadFailed;
+                try reloadKey(hwnd, c.VK_F7);
+            }
+            try reloadKey(hwnd, punctuation.vk);
+            break :blk try waitLinkPrompt(hwnd);
+        } else try openLinkPrompt(hwnd, 'S');
+        // Only approve our own probe command, never the default web handler.
+        var title: [128]u16 = undefined;
+        const len = c.GetWindowTextW(popup, &title, title.len);
+        const caption: []const u16 = if (i >= 5) std.unicode.utf8ToUtf16LeStringLiteral("Termole — Run this command?") else std.unicode.utf8ToUtf16LeStringLiteral("Termole — Open URL with this command?");
+        if (len <= 0 or !std.mem.eql(u16, title[0..@intCast(len)], caption)) return error.WrongPrompt;
+        const expected: []const u8 = switch (i) {
+            0, 5 => "",
+            6, 8 => "issue:AB 42",
+            7 => "hash:dead",
+            else => test_uri,
+        };
+        if (c.PostMessageW(popup, c.WM_COMMAND, if (expected.len == 0) c.IDNO else c.IDYES, 0) == 0) return error.ModalKeyFailed;
+        for (0..250) |_| {
+            if (c.IsWindow(popup) == 0 and c.IsWindowEnabled(hwnd) != 0) break;
+            c.Sleep(10);
+        } else return error.PromptTimeout;
+        if (expected.len != 0) try expectLivePrefix(@src().line, io, child.stderr.?, "termole: pipe process exited (23)\n");
+        const actual = try dir.readFileAlloc(io, path, a, .limited(2048));
+        if (!std.mem.eql(u8, actual, expected)) {
+            std.debug.print("URL case {d}: {s}\n", .{ i, actual });
+            return error.UrlArgument;
+        }
+        try dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    }
 }
 
 fn reloadDuringPrompt(io: std.Io, exe: []const u8, owner: u32, hwnd: c.HWND, popup: c.HWND, task: c.HANDLE) !void {
     try expectStage(hwnd, owner, .prepare, 1);
     try expectStage(hwnd, owner, .cancel, 1);
-    if (c.GetWindow(hwnd, c.GW_ENABLEDPOPUP) != popup or c.IsWindowEnabled(hwnd) != 0) return error.PromptLostOnCancel;
+    if (try waitLinkPrompt(hwnd) != popup or c.IsWindowEnabled(hwnd) != 0) return error.PromptLostOnCancel;
     var buf: [16]u8 = undefined;
     const pid = try std.fmt.bufPrint(&buf, "{d}", .{owner});
     var reload = try std.process.spawn(io, .{ .argv = &.{ exe, "reload", pid } });
@@ -881,7 +1461,7 @@ fn reloadDuringPrompt(io: std.Io, exe: []const u8, owner: u32, hwnd: c.HWND, pop
         c.Sleep(10);
     } else return error.StaleConfirmation;
     if (try windows(owner, 1) != hwnd or c.WaitForSingleObject(task, 0) != c.WAIT_TIMEOUT) return error.AppletWindowReplaced;
-    _ = try openLinkPrompt(hwnd);
+    _ = try blockedLinkPrompt(owner, hwnd);
 }
 
 fn checkBlockedExit(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, server_id: u32) !void {
@@ -913,7 +1493,13 @@ fn checkBlockedExit(io: std.Io, exe: []const u8, self: []const u8, pid: []const 
                 try enterSystemLoop(hwnd, std.mem.eql(u8, case.mode, "menu"));
             } else if (!std.mem.eql(u8, case.mode, "plain")) {
                 try waitTitle(owner, "blocked-modal-ready");
-                const popup = try openLinkPrompt(hwnd);
+                const popup = blockedLinkPrompt(owner, hwnd) catch |err| {
+                    std.debug.print("blocked prompt: hosted={} mode={s} close={} enabled={} ctrl={d} shift={d} alt={d}\n", .{
+                        hosted,                           case.mode,                      case.close_window,             c.IsWindowEnabled(hwnd) != 0,
+                        c.GetAsyncKeyState(c.VK_CONTROL), c.GetAsyncKeyState(c.VK_SHIFT), c.GetAsyncKeyState(c.VK_MENU),
+                    });
+                    return err;
+                };
                 if (std.mem.eql(u8, case.mode, "exit")) try reloadDuringPrompt(io, exe, owner, hwnd, popup, task);
             }
             if (case.close_window or std.mem.eql(u8, case.mode, "exit") or disconnect) {
@@ -942,6 +1528,122 @@ pub fn main(init: std.process.Init) !void {
     defer args.deinit();
     const self = args.next() orelse return error.MissingExecutable;
     const first_arg = args.next() orelse return error.MissingExecutable;
+    if (std.mem.eql(u8, first_arg, "--isolated")) {
+        // Changing just this thread's desktop leaves descendants on Default.
+        // Start the driver on a separate desktop so posted shortcuts cannot
+        // pick up physical input or modifiers from the active desktop.
+        const label = try std.fmt.allocPrint(a, "Termole-test-{d}-{d}", .{ c.GetCurrentProcessId(), c.GetTickCount64() });
+        const desktop_name = try std.unicode.utf8ToUtf16LeAllocZ(a, label);
+        const desktop = c.CreateDesktopW(desktop_name.ptr, null, null, 0, c.GENERIC_ALL, null) orelse return error.CreateDesktop;
+        defer _ = c.CloseDesktop(desktop);
+        var startup = std.mem.zeroes(c.STARTUPINFOW);
+        c.GetStartupInfoW(&startup);
+        startup.lpDesktop = desktop_name.ptr;
+        // build.zig supplies the driver path and its arguments, already quoted.
+        const cmd = try a.dupeSentinel(u16, std.mem.trimStart(u16, args.cmd_line[args.index..], &.{ ' ', '\t' }), 0);
+        const path = try std.unicode.utf8ToUtf16LeAllocZ(a, self);
+        var proc: c.PROCESS_INFORMATION = undefined;
+        if (c.CreateProcessW(path.ptr, cmd.ptr, null, null, 1, 0, null, null, &startup, &proc) == 0) return error.StartDriver;
+        defer _ = c.CloseHandle(proc.hThread);
+        defer _ = c.CloseHandle(proc.hProcess);
+        var code: u32 = 0;
+        if (c.WaitForSingleObject(proc.hProcess, c.INFINITE) != 0 or c.GetExitCodeProcess(proc.hProcess, &code) == 0 or code != 0) return error.DriverFailed;
+        return;
+    }
+    if (std.mem.eql(u8, first_arg, "--stream-driver")) {
+        const app = args.next() orelse return error.MissingExecutable;
+        const script = args.next() orelse return error.MissingScript;
+        // Check both the exact bytes and a real command interpreter. Bound
+        // the entire session independently of the three JS timer lifetimes.
+        for ([_]bool{ false, true }) |shell| {
+            const argv: []const []const u8 = if (shell)
+                &.{ app, "--script", script, "--", "cmd.exe", "/d", "/q" }
+            else
+                &.{ app, "--script", script, "--", self, "--stream-exit" };
+            var child = try std.process.spawn(io, .{ .argv = argv });
+            defer child.kill(io);
+            if (c.WaitForSingleObject(child.id.?, 60000) != c.WAIT_OBJECT_0) {
+                std.debug.print("Applet reload timed out (shell={})\n", .{shell});
+                return error.StreamTimeout;
+            }
+            const status = try child.wait(io);
+            if (status != .exited or status.exited != 43) {
+                std.debug.print("Applet reload failed (shell={}): {any}\n", .{ shell, status });
+                return error.StreamExit;
+            }
+        }
+        return;
+    }
+    if (std.mem.eql(u8, first_arg, "--stream-exit")) {
+        const input = c.GetStdHandle(c.STD_INPUT_HANDLE);
+        if (c.SetConsoleMode(input, c.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0) return error.ConsoleMode;
+        expectModeReply(input, "exit 43\r", null, 0, 120);
+        c.ExitProcess(43);
+    }
+    if (std.mem.eql(u8, first_arg, "--desktop")) return @import("desktop.zig").run(io, self, args.next() orelse return error.MissingExecutable);
+    if (std.mem.eql(u8, first_arg, "--desktop-client")) return @import("desktop.zig").client(io);
+    if (std.mem.eql(u8, first_arg, "--spawn-source") or std.mem.eql(u8, first_arg, "--spawn-child")) {
+        if (c.SetConsoleOutputCP(65001) == 0 or c.SetConsoleMode(c.GetStdHandle(c.STD_OUTPUT_HANDLE), c.ENABLE_PROCESSED_OUTPUT | c.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) return error.ConsoleMode;
+        const out = std.Io.File.stdout();
+        if (args.next()) |report| {
+            if (!std.mem.eql(u8, report, "-"))
+                try out.writeStreamingAll(io, try std.fmt.allocPrint(a, "\x1b]7;file:///{s}\x07", .{report}));
+            try out.writeStreamingAll(io, "\x1b]2;spawn-source-ready\x07");
+        } else {
+            const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", a);
+            const name = std.mem.lastIndexOfScalar(u8, cwd, '\\') orelse return error.SpawnDirectory;
+            try out.writeStreamingAll(io, try std.fmt.allocPrint(a, "\x1b]2;spawn-{s}\x07", .{cwd[name + 1 ..]}));
+        }
+        c.Sleep(30000);
+        return;
+    }
+    if (std.mem.eql(u8, first_arg, "--env-window")) {
+        if (!std.mem.eql(u8, init.environ_map.get("TERMOLE_CLIENT_MARK") orelse "", "第一=one") or init.environ_map.contains("TERMOLE_SERVER_ONLY")) return error.ClientIsolation;
+        const output = c.GetStdHandle(c.STD_OUTPUT_HANDLE);
+        if (c.SetConsoleMode(output, c.ENABLE_PROCESSED_OUTPUT | c.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) return error.ConsoleMode;
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b]2;client-environment-ready\x07");
+        c.Sleep(30000);
+        return;
+    }
+    if (std.mem.eql(u8, first_arg, "--env-stream")) {
+        try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s}|{s}|{s}|{s}|{s}|{s}", .{
+            init.environ_map.get("TERMOLE_CLIENT_MARK") orelse "absent",
+            init.environ_map.get("TERMOLE_OVERRIDE") orelse "absent",
+            init.environ_map.get("TERMOLE_SERVER_ONLY") orelse "absent",
+            init.environ_map.get("TERMOLE_FROM_SCRIPT") orelse "absent",
+            init.environ_map.get("TERMOLE_EMPTY") orelse "absent",
+            init.environ_map.get("TERMOLE_VALUE") orelse "absent",
+        }));
+        c.ExitProcess(37);
+    }
+    if (std.mem.eql(u8, first_arg, "--url-source")) {
+        if (c.SetConsoleOutputCP(65001) == 0) return error.ConsoleMode;
+        const output = c.GetStdHandle(c.STD_OUTPUT_HANDLE);
+        if (c.SetConsoleMode(output, c.ENABLE_PROCESSED_OUTPUT | c.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) return error.ConsoleMode;
+        // ConPTY may forward a title before it presents the preceding cells.
+        // Make readiness depend on a reply from the terminal after the link.
+        const input = c.GetStdHandle(c.STD_INPUT_HANDLE);
+        if (c.SetConsoleMode(input, c.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0) return error.ConsoleMode;
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b]8;;" ++ test_uri ++ "\x07https://other.invalid\x1b]8;;\x07\r\nid:AB 42 rev:dead\x1bP+q5846\x1b\\");
+        expectModeReply(input, "\x1bP1+r5846\x1b\\", null, 0, 126);
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b]2;url-launch-ready\x07");
+        return;
+    }
+    if (std.mem.eql(u8, first_arg, "--regex-sink")) {
+        const path = args.next() orelse return error.MissingTarget;
+        const rule = args.next() orelse return error.MissingRule;
+        const capture = args.next() orelse return error.MissingCapture;
+        if (args.next() != null) return error.LongCommand;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.fmt.allocPrint(a, "{s}:{s}", .{ rule, capture }) });
+        c.ExitProcess(23);
+    }
+    if (std.mem.eql(u8, first_arg, "--url-sink")) {
+        const path = args.next() orelse return error.MissingTarget;
+        const uri = args.next() orelse return error.MissingUrl;
+        if (args.next() != null) return error.LongCommand;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = uri });
+        c.ExitProcess(23);
+    }
     if (std.mem.eql(u8, first_arg, "--argv-probe")) {
         for ([_][]const u8{ "", "中文 路径\\", "a\"b", "--client", "-C", "applet", "--" }) |expected| {
             if (!std.mem.eql(u8, args.next() orelse return error.ShortCommand, expected)) return error.CommandChanged;
@@ -949,8 +1651,9 @@ pub fn main(init: std.process.Init) !void {
         if (args.next() != null) return error.LongCommand;
         std.process.exit(57);
     }
+    const pixels_only = std.mem.eql(u8, first_arg, "--pixels-only");
     var captures = Captures{ .enabled = !std.mem.eql(u8, first_arg, "--no-capture") };
-    const exe = if (captures.enabled) first_arg else args.next() orelse return error.MissingExecutable;
+    const exe = if (pixels_only or !captures.enabled) args.next() orelse return error.MissingExecutable else first_arg;
     if (std.mem.eql(u8, exe, "--check-modes")) {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(a);
@@ -969,8 +1672,9 @@ pub fn main(init: std.process.Init) !void {
         const request = @as(isize, c.GetCurrentProcessId()) << 2;
         if (c.SendMessageTimeoutW(hwnd, c.WM_APP + 2, server_id, request, c.SMTO_ABORTIFHUNG | c.SMTO_ERRORONEXIT, 5000, &result) == 0 or result != 4) return error.ReloadPrepare;
         try reloadKey(hwnd, c.VK_F8);
-        c.Sleep(100);
-        try waitTitle(server_id, "ready-2");
+        // F8 must already have been dispatched, but its callback must stay
+        // suspended until this process exits and the candidate is discarded.
+        try checkKeyQueue(server_id, hwnd, "ready-2");
         return;
     }
     if (std.mem.eql(u8, exe, "--blocked-caller")) {
@@ -983,9 +1687,17 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, mode, "prompt") or std.mem.eql(u8, mode, "exit") or std.mem.eql(u8, mode, "disconnect")) {
             const display = c.GetStdHandle(c.STD_ERROR_HANDLE);
             if (c.SetConsoleMode(display, c.ENABLE_PROCESSED_OUTPUT | c.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) return error.ConsoleMode;
-            const prompt = "\x1b[Hhttps://example.invalid/\x1b]2;blocked-modal-ready\x07";
+            // A title update alone need not mean the URL has reached the VT
+            // grid. Wait for Termole to answer a query following the text
+            // before advertising the task PID to the keyboard driver.
+            const keyboard = c.CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("CONIN$"), 0xc0000000, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, null, c.OPEN_EXISTING, 0, null);
+            if (keyboard == c.INVALID_HANDLE_VALUE) return error.NoKeyboard;
+            defer _ = c.CloseHandle(keyboard);
+            if (c.SetConsoleMode(keyboard, c.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0) return error.ConsoleMode;
+            const prompt = "\x1b[Hhttps://example.invalid/\x1b]2;blocked-modal-ready\x07\x1bP+q5846\x1b\\";
             var written: u32 = 0;
             if (c.WriteFile(display, prompt, prompt.len, &written, null) == 0 or written != prompt.len) return error.PromptFailed;
+            expectModeReply(keyboard, "\x1bP1+r5846\x1b\\", null, 0, 126);
         }
         const pid_bytes: u32 = c.GetCurrentProcessId();
         const out = std.Io.File.stdout();
@@ -1013,8 +1725,14 @@ pub fn main(init: std.process.Init) !void {
         var info: c.CONSOLE_SCREEN_BUFFER_INFO = undefined;
         const queried = c.GetConsoleScreenBufferInfo(screen, &info);
         _ = c.CloseHandle(screen);
-        const rows: i16 = if (applet) 16 else 24;
-        if (queried == 0 or info.dwSize.X != 80 or info.dwSize.Y != rows) return error.DefaultGridMismatch;
+        const custom = args.next() != null;
+        const rows: i16 = if (custom) 12 else if (applet) 16 else 24;
+        const cols: i16 = if (custom) 55 else 80;
+        if (queried == 0 or info.dwSize.X != cols or info.dwSize.Y != rows) return error.GridMismatch;
+        if (custom) {
+            const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", a);
+            if (!std.mem.eql(u8, std.fs.path.basename(cwd), "tests")) return error.WorkingDirectoryMismatch;
+        }
         if (applet) {
             try std.Io.File.stdout().writeStreamingAll(io, "\xff\x00\x80");
             try std.Io.File.stderr().writeStreamingAll(io, "diagnostic");
@@ -1047,6 +1765,23 @@ pub fn main(init: std.process.Init) !void {
         c.Sleep(20);
         try std.Io.File.stdout().writeStreamingAll(io, "ion=2\r\n");
         return;
+    }
+    if (std.mem.eql(u8, exe, "--tray-probe")) {
+        const input = c.GetStdHandle(c.STD_INPUT_HANDLE);
+        if (c.SetConsoleMode(input, c.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0 or
+            c.SetConsoleMode(c.GetStdHandle(c.STD_OUTPUT_HANDLE), c.ENABLE_PROCESSED_OUTPUT | c.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0)
+            return error.ConsoleMode;
+        const watchdog = try std.Thread.spawn(.{}, inputTimeout, .{});
+        watchdog.detach();
+        const stdout = std.Io.File.stdout();
+        try stdout.writeStreamingAll(io, "\x1b]99;i=probe:c=1:d=0;Termole notification test\x07" ++
+            "\x1b]99;i=probe:p=body;This banner closes automatically.\x07" ++
+            "\x1b]99;i=other:p=close;\x07\x1b]99;i=before:p=alive;\x07");
+        expectModeReply(input, "\x1b]99;i=before:p=alive;probe\x1b\\", null, 0, 91);
+        c.Sleep(2500);
+        try stdout.writeStreamingAll(io, "\x1b]99;i=probe:p=close;\x07\x1b]99;i=probe:p=close;\x07\x1b]99;i=after:p=alive;\x07");
+        expectModeReply(input, "\x1b]99;i=probe:p=close;\x1b\\\x1b]99;i=after:p=alive;\x1b\\", null, 0, 92);
+        c.ExitProcess(0);
     }
     if (std.mem.eql(u8, exe, "--notification-probe")) {
         if (c.SetConsoleOutputCP(65001) == 0) return error.ConsoleEncoding;
@@ -1088,6 +1823,20 @@ pub fn main(init: std.process.Init) !void {
             if (status != .exited or status.exited != 0) return error.LogProbe;
         }
         return;
+    }
+    if (std.mem.eql(u8, exe, "--hint-paste-probe")) {
+        const input = c.GetStdHandle(c.STD_INPUT_HANDLE);
+        if (c.SetConsoleMode(input, c.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0 or
+            c.SetConsoleMode(c.GetStdHandle(c.STD_OUTPUT_HANDLE), c.ENABLE_PROCESSED_OUTPUT | c.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0)
+            return error.ConsoleMode;
+        const watchdog = try std.Thread.spawn(.{}, inputTimeout, .{});
+        watchdog.detach();
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b]22;pointer\x07");
+        // Each selection sends one marker, even if no paste is expected.
+        const selections = "\x1b[200~https://a.org\x1b[201~!!!!!";
+        expectModeReply(input, selections ++ selections, null, 0, 95);
+        expectModeReply(input, "\x1b[200~a.org\x1b[201~\x1b[200~primary\x1b[201~a.orgprimary", null, 0, 96);
+        c.ExitProcess(42);
     }
     if (std.mem.eql(u8, exe, "--modified-key-probe")) {
         const input = c.GetStdHandle(c.STD_INPUT_HANDLE);
@@ -1131,12 +1880,22 @@ pub fn main(init: std.process.Init) !void {
             }
             if (count != probe[1].len) c.ExitProcess(115);
         }
+        // Only the alternate screen should receive page, Pipe and prompt keys.
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b[?1049h");
+        expectModeReply(input, "\x1b[5;2~\x1b[6;2~\x1b[20~\x1b[23~\x1b[24~!", null, 0, 118);
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b[?1049l");
+        expectModeReply(input, "!", null, 0, 119);
+        expectModeReply(input, "A中!", null, 0, 121);
         c.ExitProcess(42);
     }
     if (std.mem.eql(u8, exe, "--keypad-probe")) {
+        if (c.SetConsoleCP(65001) == 0) return error.ConsoleMode;
         const input = c.GetStdHandle(c.STD_INPUT_HANDLE);
         if (c.SetConsoleMode(input, c.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0 or c.SetConsoleMode(c.GetStdHandle(c.STD_OUTPUT_HANDLE), c.ENABLE_PROCESSED_OUTPUT | c.ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) return error.ConsoleMode;
-        const watchdog = try std.Thread.spawn(.{}, inputTimeout, .{});
+        // Process-owned auto-reset event, shared with the detached watchdog
+        // until ExitProcess. Only completed phases may renew the deadline.
+        const progress = c.CreateEventW(null, 0, 0, null) orelse return error.InputGate;
+        const watchdog = try std.Thread.spawn(.{}, keypadTimeout, .{progress});
         watchdog.detach();
         try std.Io.File.stdout().writeStreamingAll(io, "\x1b]2;query-capability\x07\x1b]99;i=test:p=?;\x1b\\");
         const capability = "\x1b]99;i=test:p=?;p=title,body,?,close,alive,icon,buttons:a=focus,report:c=1:o=unfocused,invisible:u=0,1,2:w=1:s=system,silent,error,warn,warning,info,question\x1b\\";
@@ -1154,15 +1913,24 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.File.stdout().writeStreamingAll(io, "\x1b]99;i=missing:p=close;\x1b\\\x1b]99;i=probe:p=alive;\x1b\\\x1b]99;i=test:p=?;\x1b\\");
             expectModeReply(input, "\x1b]99;i=probe:p=alive;\x1b\\" ++ capability, null, round << 8, 93);
         }
+        if (c.SetEvent(progress) == 0) return error.InputGate;
         try std.Io.File.stdout().writeStreamingAll(io, "\x1b[?1049h\x1b[?1007h\x1b[?1l\x1b]2;wheel-probe-ready\x07");
-        for ("a\x1b[Ab\x1b[Bc") |want| {
-            var byte: u8 = undefined;
-            var n: u32 = 0;
-            if (c.ReadFile(input, &byte, 1, &n, null) == 0 or n != 1 or byte != want) return error.WheelInput;
+        expectModeReply(input, "a\x1b[Ab\x1b[Bc", null, 0, 94);
+        // Synchronize each mode change before advertising readiness to the driver.
+        for ([_]struct { []const u8, []const u8, []const u8 }{
+            .{ "\x1b[?1007l", "wheel-disabled", "de" },
+            .{ "\x1b[?1007h\x1b[?1h", "wheel-application", "\x1bOAd\x1bOBe" },
+        }) |phase| {
+            if (c.SetEvent(progress) == 0) return error.InputGate;
+            try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s}\x1bP+q5846\x1b\\", .{phase[0]}));
+            expectModeReply(input, "\x1bP1+r5846\x1b\\", null, 0, 122);
+            try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "\x1b]2;{s}\x07", .{phase[1]}));
+            expectModeReply(input, phase[2], null, 0, 123);
         }
-        try std.Io.File.stdout().writeStreamingAll(io, "\x1b[?1049l\x1b[?1000h\x1b[?1006h\x1b[?1035l\x1b=\x1b]2;keypad-probe-ready\x07");
+        if (c.SetEvent(progress) == 0) return error.InputGate;
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b[?1l\x1b[?1049l\x1b[?1000h\x1b[?1006h\x1b[?1035l\x1b=\x1b]2;keypad-probe-ready\x07");
         const expected = "gh\x1b[<64;1;1Mi" ++
-            "abcdef\x1bOq\x1b[1;2P\x1b[1;2R\x1b[24;2~\x1b[<128;1;1M\x1b[<128;1;1m\x1b[<129;1;1M\x1b[<129;1;1m" ++
+            "abcdefghi\x1bOq中文\x00\x1b[A中文\x00\x1b[A\x1b[1;2P\x1b[1;2R\x1b[24;2~\x1b[<128;1;1M\x1b[<128;1;1m\x1b[<129;1;1M\x1b[<129;1;1m" ++
             "\x1b[<0;1;1M\x1b[<2;1;1M\x1b[<0;1;1m\x1b[<2;1;1m!\x1bx";
         var bytes: [expected.len]u8 = undefined;
         var offset: usize = 0;
@@ -1172,6 +1940,7 @@ pub fn main(init: std.process.Init) !void {
             offset += n;
         }
         if (!std.mem.eql(u8, &bytes, expected)) return error.KeypadInput;
+        if (c.SetEvent(progress) == 0) return error.InputGate;
         try std.Io.File.stdout().writeStreamingAll(io, "\x1b[>11u\x1b]2;kitty-probe-ready\x07");
         var reports: [192]u8 = undefined;
         offset = 0;
@@ -1233,8 +2002,16 @@ pub fn main(init: std.process.Init) !void {
         _ = try client.wait(io);
         return error.UnexpectedClientExit;
     }
-    try checkPidFile(io, a, exe);
-    var host = try std.process.spawn(io, .{ .argv = &.{ exe, "--server", "-S", "--print-pid=1" }, .stdout = .pipe });
+    if (!pixels_only) try checkPidFile(io, a, exe);
+    var server_vars = try init.environ_map.clone(a);
+    const profile_path = try std.fmt.allocPrint(a, ".zig-cache/用户 配置-{d}-{d}", .{ c.GetCurrentProcessId(), c.GetTickCount64() });
+    try std.Io.Dir.cwd().createDir(io, profile_path, .default_dir);
+    defer std.Io.Dir.cwd().deleteDir(io, profile_path) catch {};
+    const profile = try std.Io.Dir.cwd().realPathFileAlloc(io, profile_path, a);
+    try server_vars.put("APPDATA", profile);
+    try server_vars.put("TERMOLE_CLIENT_MARK", "server");
+    try server_vars.put("TERMOLE_SERVER_ONLY", "server-only");
+    var host = try std.process.spawn(io, .{ .argv = &.{ exe, "--server", "-S", "--print-pid=1" }, .stdout = .pipe, .environ_map = &server_vars });
     defer host.kill(io);
     const id = c.GetProcessId(host.id.?);
     const pid = try std.fmt.allocPrint(a, "{d}", .{id});
@@ -1245,7 +2022,28 @@ pub fn main(init: std.process.Init) !void {
         if (available >= ready.len) break;
         c.Sleep(10);
     } else return error.ServerTimeout;
-    try expectStream(io, host.stdout.?, ready);
+    try expectStream(@src().line, io, host.stdout.?, ready);
+    if (pixels_only) {
+        // PrintWindow returns white for DXGI surfaces on inactive desktops.
+        // Repeat the six EOF/reload captures and the held DEC 5 frame here.
+        try checkAppletEof(io, a, exe, self, pid, id, &captures);
+        const sink = try std.Io.Dir.cwd().realPathFileAlloc(io, self, a);
+        const reported = try std.Io.Dir.cwd().realPathFileAlloc(io, "tests", a);
+        std.mem.replaceScalar(u8, reported, '\\', '/');
+        var terminal = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "--hold", "-T", "held terminal", "-o", "locked-title=yes", "-o", "colors.foreground=00ff00", "-o", "colors.background=000000", "-D", "src", "-e", sink, "--sixel-probe", reported } });
+        defer terminal.kill(io);
+        const hwnd = try windowByTitle(id, "held terminal");
+        try isolateProbeInput(hwnd);
+        captures.check(hwnd, "held terminal", 0x00ff00);
+        if (captures.failures != 0) return error.DesktopCaptureFailures;
+        if (c.PostMessageW(hwnd, c.WM_CLOSE, 0, 0) == 0 or c.WaitForSingleObject(terminal.id.?, 10000) != 0) return error.CloseTimeout;
+        const status = try terminal.wait(io);
+        if (status != .exited or status.exited != 57) return error.HoldStatus;
+        return;
+    }
+    try checkLaunchGeometry(io, a, exe, pid, id);
+    try checkSpawnKeys(io, a, exe, self, pid, id);
+    try checkDiscovery(io, a, exe, profile, id, pid);
     try checkClientDirectory(io, a, exe, id, pid);
     try checkScriptDirectory(io, a, exe, plugin, id, pid);
     const probe_path = try std.fmt.allocPrint(a, ".zig-cache/命令 探针-{s}.exe", .{pid});
@@ -1253,17 +2051,28 @@ pub fn main(init: std.process.Init) !void {
     try probe_dir.copyFile(self, probe_dir, probe_path, io, .{ .replace = false });
     defer probe_dir.deleteFile(io, probe_path) catch {};
     const probe = [_][]const u8{ try probe_dir.realPathFileAlloc(io, probe_path, a), "--argv-probe", "", "中文 路径\\", "a\"b", "--client", "-C", "applet", "--" };
-    for ([_][]const []const u8{
-        &([_][]const u8{exe} ++ probe),
-        &([_][]const u8{ exe, "-T", "title with spaces", "-o", "locked-title=true" } ++ probe),
-        &([_][]const u8{ exe, "--client", pid } ++ probe),
-        &([_][]const u8{ exe, "--client", pid, "-d", "error", "-W", "55x12" } ++ probe),
-        &([_][]const u8{ exe, "-e" } ++ probe),
-        &([_][]const u8{ exe, "--client", pid, "--" } ++ probe),
-    }) |argv| {
-        var direct = try std.process.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
-        defer direct.kill(io);
-        try finish(io, &direct, "", "", 57);
+    try checkUrlLaunch(io, a, exe, probe[0], pid);
+    try checkClientOptions(io, a, exe, probe[0], id, pid);
+    // Run the same argument boundaries through both launch paths.
+    for ([_][]const []const u8{ &.{exe}, &.{ exe, "--client", pid } }) |prefix| {
+        for ([_][]const []const u8{
+            &.{},
+            &.{ "-T", "title with spaces", "-o", "locked-title=true" },
+            &.{ "-d", "error", "-W", "55x12" },
+            &.{"-e"},
+            &.{"--"},
+            &.{ "--working-directory", "tests", "--window-size-pixels=640x360", "--title", "中文 标题", "--" },
+            &.{ "--window-size-chars=55x12", "--override", "locked-title=true", "applet", "--" },
+        }) |options| {
+            var argv: [3 + 6 + probe.len][]const u8 = undefined;
+            @memcpy(argv[0..prefix.len], prefix);
+            @memcpy(argv[prefix.len..][0..options.len], options);
+            const offset = prefix.len + options.len;
+            @memcpy(argv[offset..][0..probe.len], &probe);
+            var direct = try std.process.spawn(io, .{ .argv = argv[0 .. offset + probe.len], .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
+            defer direct.kill(io);
+            try finish(@src().line, io, &direct, "", "", 57);
+        }
     }
     for ([_][]const []const u8{
         &.{ exe, "--unknown-option" },
@@ -1288,9 +2097,9 @@ pub fn main(init: std.process.Init) !void {
     }) |case| {
         var client = try std.process.spawn(io, .{ .argv = case.args, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
         defer client.kill(io);
-        try finish(io, &client, "", case.diagnostic, case.code);
+        try finish(@src().line, io, &client, "", case.diagnostic, case.code);
     }
-    try checkExitCodes(io, exe, self, pid);
+    try checkExitCodes(io, exe, probe[0], pid);
     try checkBlockedExit(io, exe, self, pid, id);
     try checkBlockedDiagnostics(io, exe, self, pid, id, failure);
     const command = try std.fmt.allocPrint(a, "desktop-notifications.command=\"{s}\" --notification-helper ${{icon}} ${{title}} ${{body}} ${{urgency}} ${{replace-id}} ${{sound-name}} ${{muted}} ${{action-argument}}", .{self});
@@ -1310,7 +2119,7 @@ pub fn main(init: std.process.Init) !void {
     var right = try start(io, exe, pid, "tests", script ++ "32");
     defer right.kill(io);
     _ = try windows(id, 2);
-    try finish(io, &left, "\x00\xff\x80\r\n", "cli value/xterm-256color/truecolor/True/src", 31);
+    try finish(@src().line, io, &left, "\x00\xff\x80\r\n", "cli value/xterm-256color/truecolor/True/src", 31);
     const survivor = try windows(id, 1);
     var extra = try start(io, exe, pid, "tests", "if($env:TERMOLE_HOSTED_64C87B -in 'isolated','cli value'){exit 88};" ++ script ++ "33");
     defer extra.kill(io);
@@ -1337,7 +2146,7 @@ pub fn main(init: std.process.Init) !void {
     });
     defer failing.kill(io);
     _ = try windows(id, 2);
-    try finish(io, &failing, "\xff\x00script", "termole: script callback failed (ScriptEvaluation: peer 失败)\n", 41);
+    try finish(@src().line, io, &failing, "\xff\x00script", "termole: script callback failed (ScriptEvaluation: peer 失败)\n", 41);
     // A second caller receives its own live diagnostics before stdin EOF.
     // The first caller's stderr must still contain only its child output.
     var timed = try std.process.spawn(io, .{
@@ -1348,15 +2157,15 @@ pub fn main(init: std.process.Init) !void {
     });
     defer timed.kill(io);
     _ = try windows(id, 2);
-    try expectLivePrefix(io, timed.stderr.?, "termole: frame rendered in ");
+    try expectLivePrefix(@src().line, io, timed.stderr.?, "termole: frame rendered in ");
     try timed.stdin.?.writeStreamingAll(io, "\x00\xffraw");
     timed.stdin.?.close(io);
     timed.stdin = null;
     if (c.WaitForSingleObject(timed.id.?, 10000) != 0) return error.TimerExit;
-    try expectStream(io, timed.stdout.?, "\x00\xffraw");
+    try expectStream(@src().line, io, timed.stdout.?, "\x00\xffraw");
     const timed_status = try timed.wait(io);
     if (timed_status != .exited or timed_status.exited != 39) return error.TimerStatus;
-    try finish(io, &extra, "\xff\x00after", "tests", 33);
+    try finish(@src().line, io, &extra, "\xff\x00after", "tests", 33);
     _ = try windows(id, 0);
     var terminal = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "--", "cmd.exe", "/d", "/c", "exit 47" } });
     defer terminal.kill(io);
@@ -1403,6 +2212,8 @@ pub fn main(init: std.process.Init) !void {
     defer resized.kill(io);
     try waitTitle(id, "visibility-ready");
     const target = try windows(id, 1);
+    // Only explicitly posted input belongs to this byte-exact probe.
+    try isolateProbeInput(target);
     const previous_dpi = c.SetThreadDpiAwarenessContext(c.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) orelse return error.DpiAwareness;
     defer _ = c.SetThreadDpiAwarenessContext(previous_dpi);
     var original_client: c.RECT = undefined;
@@ -1414,9 +2225,9 @@ pub fn main(init: std.process.Init) !void {
         try reloadKey(target, c.VK_F9);
         // F6 is handled synchronously and fences the queued F9 callback.
         try reloadKey(target, c.VK_F6);
-        try expectLivePrefix(io, resized.stderr.?, "termole: reload-config failed (ReloadBusy)\n");
+        try expectLivePrefix(@src().line, io, resized.stderr.?, "termole: reload-config failed (ReloadBusy)\n");
         try stageReload(target, id, if (commit) .commit_reset else .cancel);
-        if (!commit) try expectLivePrefix(io, resized.stderr.?, "termole: script callback failed (ScriptEvaluation: staged shortcut)\n");
+        if (!commit) try expectLivePrefix(@src().line, io, resized.stderr.?, "termole: script callback failed (ScriptEvaluation: staged shortcut)\n");
     }
     if (c.PostMessageW(target, c.WM_CHAR, 'v', 1) == 0) return error.VisibilityInput;
     try waitTitle(id, "visibility-minimize");
@@ -1427,8 +2238,11 @@ pub fn main(init: std.process.Init) !void {
     const dark_theme = "[main]\ninitial-color-theme='dark'\n[csd]\npreferred='none'\n[tweak]\ngrapheme-width-method='wcswidth'\n";
     try cwd.writeFile(io, .{ .sub_path = shell_path, .data = "const tag = 'new';\n" ++ listener });
     try cwd.writeFile(io, .{ .sub_path = theme_path, .data = dark_theme ++ "unknown-key=true\n" });
-    try expectRejectedReload(io, exe, pid);
-    try expectLivePrefix(io, resized.stderr.?, "termole: reload failed (UnknownSetting)\n");
+    expectRejectedReload(io, exe, pid) catch |err| {
+        if (c.WaitForSingleObject(resized.id.?, 1000) == 0) try checkModeStatus(io, &resized);
+        return err;
+    };
+    try expectLivePrefix(@src().line, io, resized.stderr.?, "termole: reload failed (UnknownSetting)\n");
     if (c.GetWindowLongW(target, c.GWL_STYLE) & c.WS_CAPTION == 0) return error.CaptionLost;
     if (c.PostMessageW(target, c.WM_CHAR, 'v', 1) == 0) return error.ThemeInput;
     try waitTitle(id, "theme-retry-ready");
@@ -1489,7 +2303,7 @@ pub fn main(init: std.process.Init) !void {
     if (c.IsZoomed(framed) == 0 or c.GetWindowLongW(framed, c.GWL_STYLE) & c.WS_CAPTION != 0) return error.MaximizedCaption;
     _ = c.SendMessageW(framed, c.WM_SYSCOMMAND, c.SC_RESTORE, 0);
     if (c.IsZoomed(framed) != 0 or c.GetWindowLongW(framed, c.GWL_STYLE) & c.WS_CAPTION == 0) return error.RestoredCaption;
-    var second = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "-c", cfg_path, "--script", js_path, "--", "cmd.exe", "/d", "/q" }, .stderr = .pipe });
+    var second = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "-c", cfg_path, "-o", "key-bindings.search-start=F5", "--script", js_path, "--", "cmd.exe", "/d", "/q" }, .stderr = .pipe });
     defer second.kill(io);
     try waitTitle(id, "ready-2");
     first.kill(io);
@@ -1507,7 +2321,7 @@ pub fn main(init: std.process.Init) !void {
         if (c.WaitForSingleObject(owner.id.?, 15000) != c.WAIT_OBJECT_0) return error.ReloadOwnerTimeout;
         const owner_status = try owner.wait(io);
         if (owner_status != .exited or owner_status.exited != 0) return error.ReloadOwnerFailed;
-        try waitTitle(id, "resumed-2");
+        try expectResumed(id, plain, "owner exited");
     }
     const font_file = try dir.createFile(io, font_path, .{ .exclusive = true });
     font_file.close(io);
@@ -1517,21 +2331,21 @@ pub fn main(init: std.process.Init) !void {
     try waitTitle(id, "ready-3");
     // Stage a real DirectWrite replacement on every attempt. The failed
     // attempts discard it and the successful one adopts it.
-    try dir.writeFile(io, .{ .sub_path = font_path, .data = "[main]\nfont='Consolas:pixelsize=23'\n" });
+    try dir.writeFile(io, .{ .sub_path = font_path, .data = "[main]\nfont='Consolas:pixelsize=23:fontfeatures=ss01:fontfeatures=cv01=1'\n" });
     // A later failure must preserve the other window's realm and shared data.
     try dir.writeFile(io, .{ .sub_path = cfg_path, .data = "[main]\nunknown-key=true\n" });
     try expectRejectedReload(io, exe, pid);
-    try expectLivePrefix(io, second.stderr.?, "termole: reload failed (UnknownSetting)\n");
+    try expectLivePrefix(@src().line, io, second.stderr.?, "termole: reload failed (UnknownSetting)\n");
     try dir.writeFile(io, .{ .sub_path = cfg_path, .data = "[main]\nletter-spacing=32767\n" });
     try expectRejectedReload(io, exe, pid);
-    try expectLivePrefix(io, second.stderr.?, "termole: reload failed (FontMetrics)\n");
+    try expectLivePrefix(@src().line, io, second.stderr.?, "termole: reload failed (FontMetrics)\n");
     try waitTitle(id, "ready-3");
     try dir.writeFile(io, .{ .sub_path = cfg_path, .data = "[main]\nlocked-title=true\n" });
     // A truncated import would resolve to the candidate itself and commit.
     const malformed = try std.fmt.allocPrint(a, "import './{s}\\u0000.other';", .{std.fs.path.basename(js_path)});
     try dir.writeFile(io, .{ .sub_path = js_path, .data = malformed });
     try expectRejectedReload(io, exe, pid);
-    try expectLivePrefix(io, second.stderr.?, "termole: reload failed (ScriptEvaluation: NUL in module specifier)\n");
+    try expectLivePrefix(@src().line, io, second.stderr.?, "termole: reload failed (ScriptEvaluation: NUL in module specifier)\n");
     try waitTitle(id, "ready-3");
     try dir.writeFile(io, .{ .sub_path = js_path, .data =
         \\termole.set('main.title','bad candidate');
@@ -1543,13 +2357,13 @@ pub fn main(init: std.process.Init) !void {
         \\});
     });
     try expectRejectedReload(io, exe, pid);
-    try expectLivePrefix(io, second.stderr.?, "termole: reload failed (ScriptEvaluation: async reload failure)\n");
+    try expectLivePrefix(@src().line, io, second.stderr.?, "termole: reload failed (ScriptEvaluation: async reload failure)\n");
     try dir.writeFile(io, .{ .sub_path = js_path, .data =
         \\for (let i = 0; i < 1025; i++) termole.on("reload", () => {});
     });
     try expectRejectedReload(io, exe, pid);
-    try expectLivePrefix(io, second.stderr.?, "termole: reload failed (ScriptEvaluation: too many listeners for one event)\n");
-    try waitTitle(id, "resumed-2");
+    try expectLivePrefix(@src().line, io, second.stderr.?, "termole: reload failed (ScriptEvaluation: too many listeners for one event)\n");
+    try expectResumed(id, plain, "rejected reload");
     try waitTitle(id, "ready-3");
     // A timed-out realm must not leave a self-replenishing Promise chain
     // on the shared runtime when the next client starts.
@@ -1558,13 +2372,13 @@ pub fn main(init: std.process.Init) !void {
         \\again();
     });
     try expectRejectedReload(io, exe, pid);
-    try expectLivePrefix(io, second.stderr.?, "termole: reload failed (ScriptTimeout)\n");
+    try expectLivePrefix(@src().line, io, second.stderr.?, "termole: reload failed (ScriptTimeout)\n");
     try reloadKey(plain, c.VK_F7);
-    try expectLivePrefix(io, second.stderr.?, "termole: script callback failed (ScriptTimeout)\n");
+    try expectLivePrefix(@src().line, io, second.stderr.?, "termole: script callback failed (ScriptTimeout)\n");
     var fourth = try std.process.spawn(io, options);
     defer fourth.kill(io);
     try waitTitle(id, "ready-4");
-    try waitTitle(id, "resumed-2");
+    try expectResumed(id, plain, "callback timeout");
     try waitTitle(id, "ready-3");
     fourth.kill(io);
     _ = try windows(id, 2);
@@ -1620,12 +2434,13 @@ pub fn main(init: std.process.Init) !void {
     defer held.kill(io);
     try waitTitle(id, "held terminal");
     if (c.WaitForSingleObject(held.id.?, 500) != c.WAIT_TIMEOUT) return error.PrematureClose;
-    captures.check(try windows(id, 1), "held terminal", 0x00ff00);
-    if (c.PostMessageW(try windows(id, 1), c.WM_KEYDOWN, c.VK_F7, 0) == 0) return error.PipeShortcut;
-    try expectLivePrefix(io, held.stderr.?, "termole: pipe process exited (23)\n");
+    const held_hwnd = try windows(id, 1);
+    try isolateProbeInput(held_hwnd);
+    captures.check(held_hwnd, "held terminal", 0x00ff00);
+    try reloadKey(held_hwnd, c.VK_F7);
+    try expectLivePrefix(@src().line, io, held.stderr.?, "termole: pipe process exited (23)\n");
     const received = try cwd.readFileAlloc(io, marker, a, .limited(2048));
     if (!std.mem.eql(u8, received, "tests|END")) return error.PipeSnapshotMismatch;
-    const held_hwnd = try windows(id, 1);
     {
         var reapply = try std.process.spawn(io, .{ .argv = &.{ exe, "reload", pid } });
         defer reapply.kill(io);
@@ -1634,12 +2449,18 @@ pub fn main(init: std.process.Init) !void {
         if (reapplied != .exited or reapplied.exited != 0 or try windows(id, 1) != held_hwnd) return error.ReloadFailed;
     }
     try reloadKey(held_hwnd, c.VK_F9);
-    try expectLivePrefix(io, held.stderr.?, "termole: pipe process exited (23)\n");
+    expectLivePrefix(@src().line, io, held.stderr.?, "termole: pipe process exited (23)\n") catch |err| {
+        const snapshot = try cwd.readFileAlloc(io, other_marker, a, .limited(2048));
+        std.debug.print("F9 after reload: receiver bytes={d} expected_data={} window={} enabled={} foreground={}\n", .{
+            snapshot.len, std.mem.eql(u8, snapshot, "tests|END"), c.IsWindow(held_hwnd) != 0, c.IsWindowEnabled(held_hwnd) != 0, c.GetForegroundWindow() == held_hwnd,
+        });
+        return err;
+    };
     if (!std.mem.eql(u8, try cwd.readFileAlloc(io, other_marker, a, .limited(2048)), "tests|END")) return error.PipeSecondTarget;
     for ([_][]const u8{ marker, other_marker }, [_]c.UINT{ c.WM_XBUTTONDOWN, c.WM_XBUTTONDBLCLK }) |path, message| {
         try cwd.writeFile(io, .{ .sub_path = path, .data = "" });
         if (c.PostMessageW(held_hwnd, message, c.XBUTTON2 << 16, 0) == 0) return error.PipeShortcut;
-        try expectLivePrefix(io, held.stderr.?, "termole: pipe process exited (23)\n");
+        try expectLivePrefix(@src().line, io, held.stderr.?, "termole: pipe process exited (23)\n");
         if (!std.mem.eql(u8, try cwd.readFileAlloc(io, path, a, .limited(2048)), "tests|END")) return error.PipeMouseTarget;
     }
     if (c.PostMessageW(try windows(id, 1), c.WM_XBUTTONDOWN, c.XBUTTON1 << 16, 0) == 0 or c.WaitForSingleObject(held.id.?, 10000) != 0) return error.CloseTimeout;
@@ -1658,10 +2479,14 @@ pub fn main(init: std.process.Init) !void {
         const owner = if (hosted) id else c.GetProcessId(pipe_client.id.?);
         try waitTitle(owner, "pipe-source-ready");
         const pipe_hwnd = try windows(owner, 1);
+        try isolateProbeInput(pipe_hwnd);
+        const empty_search = "Find [0/0]    —  Termole";
         try reloadKey(pipe_hwnd, c.VK_F4);
+        try waitTitle(owner, empty_search);
         if (c.PostMessageW(pipe_hwnd, c.WM_CHAR, 'd', 1) == 0) return error.SearchInput;
         try waitTitle(owner, "Find [1/3]  d  —  Termole");
         try reloadKey(pipe_hwnd, c.VK_BACK);
+        try waitTitle(owner, empty_search);
         if (c.PostMessageW(pipe_hwnd, c.WM_CHAR, 'D', 1) == 0) return error.SearchInput;
         try waitTitle(owner, "Find [1/2]  D  —  Termole");
         try reloadKey(pipe_hwnd, c.VK_F3);
@@ -1669,11 +2494,13 @@ pub fn main(init: std.process.Init) !void {
         try reloadKey(pipe_hwnd, c.VK_ESCAPE);
         try waitTitle(owner, "pipe-source-ready");
         try reloadKey(pipe_hwnd, c.VK_F4);
+        try waitTitle(owner, empty_search);
         try reloadKey(pipe_hwnd, c.VK_F3);
         try waitTitle(owner, "Find [1/2]  D  —  Termole");
         try reloadKey(pipe_hwnd, c.VK_ESCAPE);
         try waitTitle(owner, "pipe-source-ready");
         try reloadKey(pipe_hwnd, c.VK_F4);
+        try waitTitle(owner, empty_search);
         try reloadKey(pipe_hwnd, c.VK_F2);
         try waitTitle(owner, "Find [2/2]  D  —  Termole");
         try reloadKey(pipe_hwnd, c.VK_ESCAPE);
@@ -1682,11 +2509,11 @@ pub fn main(init: std.process.Init) !void {
         const snapshots = [_][]const u8{ visible, "> cmd\n历史\n" ++ visible, "历史\nABCDE\n末尾\n", "BCD" };
         for (actions, snapshots, 0..) |action, expected, i| {
             if (i == 3) {
-                if (c.PostMessageW(pipe_hwnd, c.WM_KEYDOWN, c.VK_F6, 0) == 0) return error.PipeShortcut;
+                try reloadKey(pipe_hwnd, c.VK_F6);
                 try waitTitle(owner, "pipe-selected-ready");
             }
-            if (c.PostMessageW(pipe_hwnd, c.WM_KEYDOWN, c.VK_F7 + i, 0) == 0) return error.PipeShortcut;
-            try expectLivePrefix(io, pipe_client.stderr.?, "termole: pipe process exited (23)\n");
+            try reloadKey(pipe_hwnd, @intCast(c.VK_F7 + i));
+            try expectLivePrefix(@src().line, io, pipe_client.stderr.?, "termole: pipe process exited (23)\n");
             const actual = try cwd.readFileAlloc(io, marker, a, .limited(2048));
             if (!std.mem.startsWith(u8, actual, "src|") or !std.mem.eql(u8, actual[4..], expected)) {
                 std.debug.print("pipe-{s} received {s}\n", .{ action, actual });
@@ -1698,7 +2525,7 @@ pub fn main(init: std.process.Init) !void {
         if (source_status != .exited or source_status.exited != 58) return error.HoldStatus;
         _ = try windows(owner, 0);
     }
-    var keys = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "-o", "text-bindings.a=Return", "-o", "text-bindings.b=KP_Enter", "-o", "text-bindings.c=Left", "-o", "text-bindings.d=KP_Left", "-o", "text-bindings.e=KP_7", "-o", "text-bindings.f=semicolon", "-o", "mouse-bindings.noop=BTN_SIDE BTN_EXTRA", "--", self, "--keypad-probe" } });
+    var keys = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "-o", "text-bindings.a=Return", "-o", "text-bindings.b=KP_Enter", "-o", "text-bindings.c=Left", "-o", "text-bindings.d=KP_Left", "-o", "text-bindings.e=KP_7", "-o", "text-bindings.f=semicolon", "-o", "text-bindings.g=quoteleft", "-o", "text-bindings.h=quoteright", "-o", "text-bindings.i=R1", "-o", "text-bindings.中文\\x00\\x1b[A=F10 L1", "-o", "mouse-bindings.noop=BTN_SIDE BTN_EXTRA", "--", self, "--keypad-probe" } });
     defer keys.kill(io);
     waitTitle(id, "wheel-probe-ready") catch |err| {
         var keypad_status: u32 = 0;
@@ -1717,7 +2544,20 @@ pub fn main(init: std.process.Init) !void {
         if (c.PostMessageW(wheel_window, c.WM_MOUSEWHEEL, @as(usize, units) << 16, 0) == 0 or
             c.PostMessageW(wheel_window, c.WM_CHAR, marker_byte, 1) == 0) return error.WheelPost;
     }
-    try waitTitle(id, "keypad-probe-ready");
+    inline for (.{ "wheel-disabled", "wheel-application" }) |title| {
+        try waitTitle(id, title);
+        for ([_]i16{ 40, -40 }, "de") |delta, marker_byte| {
+            const units: u16 = @bitCast(delta);
+            if (c.PostMessageW(wheel_window, c.WM_MOUSEWHEEL, @as(usize, units) << 16, 0) == 0 or
+                c.PostMessageW(wheel_window, c.WM_CHAR, marker_byte, 1) == 0) return error.WheelPost;
+        }
+    }
+    waitTitle(id, "keypad-probe-ready") catch |err| {
+        var wheel_status: u32 = 0;
+        if (c.GetExitCodeProcess(keys.id.?, &wheel_status) != 0)
+            std.debug.print("wheel client status (offset/expected/actual) {x:0>8}\n", .{wheel_status});
+        return err;
+    };
     const key_window = try windows(id, 1);
     // Mouse reporting uses whole detents even with a local multiplier of 3.
     var origin = c.POINT{ .x = 1, .y = 1 };
@@ -1728,8 +2568,9 @@ pub fn main(init: std.process.Init) !void {
             c.PostMessageW(key_window, c.WM_CHAR, marker_byte, 1) == 0) return error.WheelPost;
     }
     for ([_]struct { usize, isize }{
-        .{ c.VK_RETURN, 0x1c }, .{ c.VK_RETURN, 0x11c }, .{ c.VK_LEFT, 0x14b }, .{ c.VK_LEFT, 0x4b }, .{ c.VK_NUMPAD7, 0x47 }, .{ c.VK_OEM_1, 0x27 }, .{ c.VK_NUMPAD1, 0x4f },
-        .{ c.VK_F13, 0x64 },    .{ c.VK_F15, 0x66 },     .{ c.VK_F24, 0x76 },
+        .{ c.VK_RETURN, 0x1c }, .{ c.VK_RETURN, 0x11c }, .{ c.VK_LEFT, 0x14b },   .{ c.VK_LEFT, 0x4b }, .{ c.VK_NUMPAD7, 0x47 }, .{ c.VK_OEM_1, 0x27 }, .{ c.VK_OEM_3, 0x29 },
+        .{ c.VK_OEM_7, 0x28 },  .{ c.VK_F21, 0x6d },     .{ c.VK_NUMPAD1, 0x4f }, .{ c.VK_F10, 0x44 },  .{ c.VK_F11, 0x57 },     .{ c.VK_F13, 0x64 },   .{ c.VK_F15, 0x66 },
+        .{ c.VK_F24, 0x76 },
     }) |event| {
         const scan = (event[1] << 16) | 1;
         if (c.PostMessageW(key_window, c.WM_KEYDOWN, event[0], scan) == 0 or c.PostMessageW(key_window, c.WM_KEYUP, event[0], scan | 0xc0000000) == 0) return error.KeypadPost;

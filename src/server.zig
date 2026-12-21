@@ -6,9 +6,12 @@ const Streams = @import("session").AppletStreams;
 // Interim diagnostic records precede the final exit status. The high bit
 // belongs to the length so every 32-bit child exit code remains available.
 const diagnostic_flag: u32 = 1 << 31;
+const normal_magic = 0x01454c4f4d524554;
+const environment_magic = 0x02454c4f4d524554;
+const max_environment_units = 1024 * 1024;
 
 const Header = extern struct {
-    magic: u64 = 0x01454c4f4d524554,
+    magic: u64 = normal_magic,
     handles: [4]usize = @splat(0),
     units: u32,
     cwd_len: u32,
@@ -33,12 +36,13 @@ fn transfer(pipe: H, comptime writing: bool, bytes: if (writing) []const u8 else
     }
 }
 
-pub fn request(io: std.Io, pid: u32, line: []const u16, caller: ?H, streams: ?Streams) !u32 {
+pub fn request(io: std.Io, pid: u32, line: []const u16, caller: ?H, streams: ?Streams, send_environment: bool) !u32 {
     var buf: [64]u16 = undefined;
     const path = try name(pid, &buf);
     var cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const cwd = cwd_buf[0..try std.Io.Dir.cwd().realPath(io, &cwd_buf)];
     var header = Header{ .units = @intCast(line.len), .cwd_len = @intCast(cwd.len) };
+    if (send_environment) header.magic = environment_magic;
     if (streams) |s| header.handles = .{ @intFromPtr(caller), @intFromPtr(s.stdin), @intFromPtr(s.stdout), @intFromPtr(s.stderr) };
     var attempts: usize = 0;
     const pipe = while (attempts < 100) : (attempts += 1) {
@@ -53,6 +57,18 @@ pub fn request(io: std.Io, pid: u32, line: []const u16, caller: ?H, streams: ?St
     try transfer(pipe, true, std.mem.asBytes(&header));
     try transfer(pipe, true, std.mem.sliceAsBytes(line));
     try transfer(pipe, true, cwd);
+    if (send_environment) {
+        const raw = c.GetEnvironmentStringsW() orelse return error.EnvironmentUnavailable;
+        defer _ = c.FreeEnvironmentStringsW(raw);
+        var n: usize = 2;
+        while (raw[n - 2] != 0 or raw[n - 1] != 0) {
+            if (n == max_environment_units) return error.EnvironmentTooLarge;
+            n += 1;
+        }
+        const units: u32 = @intCast(n);
+        try transfer(pipe, true, std.mem.asBytes(&units));
+        try transfer(pipe, true, std.mem.sliceAsBytes(raw[0..n]));
+    }
     while (true) {
         var result: [2]u32 = undefined;
         try transfer(pipe, false, std.mem.asBytes(&result));
@@ -95,8 +111,21 @@ pub const Peer = struct {
     pipe: H,
     cwd: []const u8,
     handles: [4]usize,
+    environment: ?*const std.process.Environ.Map,
+    replied: *bool,
+
+    pub fn started(self: Peer) !void {
+        const result = [2]u32{ 0, 0 };
+        try transfer(self.pipe, true, std.mem.asBytes(&result));
+        self.replied.* = true;
+        // A no-wait window may live for days. Its request arena stays alive,
+        // but the connection and client process handle are no longer needed.
+        _ = c.CloseHandle(self.process);
+        _ = c.CloseHandle(self.pipe);
+    }
 
     pub fn diagnostic(self: Peer, kind: log.Level, message: []const u8) !void {
+        if (self.replied.*) return;
         if (message.len > 256) return error.MessageTooLong;
         const record = [2]u32{ @backingInt(kind), diagnostic_flag | @as(u32, @intCast(message.len)) };
         try transfer(self.pipe, true, std.mem.asBytes(&record));
@@ -112,15 +141,53 @@ pub const Peer = struct {
     }
 };
 
-fn receive(io: std.Io, pipe: H, comptime dispatch: anytype) !u32 {
+fn readEnvironment(pipe: H, a: std.mem.Allocator) !std.process.Environ.Map {
+    var units: u32 = undefined;
+    try transfer(pipe, false, std.mem.asBytes(&units));
+    if (units < 2 or units > max_environment_units) return error.InvalidRequest;
+    const raw = try a.alloc(u16, units);
+    try transfer(pipe, false, std.mem.sliceAsBytes(raw));
+    return parseEnvironment(a, raw);
+}
+
+fn parseEnvironment(a: std.mem.Allocator, raw: []const u16) !std.process.Environ.Map {
+    if (raw.len < 2 or (raw.len > 2 and raw[0] == 0) or
+        std.mem.indexOf(u16, raw, &.{ 0, 0 }) != raw.len - 2) return error.InvalidRequest;
+    var entries = std.mem.tokenizeScalar(u16, raw, 0);
+    while (entries.next()) |entry| {
+        // Windows drive-specific names may begin with '='.
+        if (std.mem.indexOfScalar(u16, entry[1..], '=') == null) return error.InvalidRequest;
+    }
+    var map = std.process.Environ.Map.init(a);
+    try map.putWindowsBlock(.{ .ptr = raw[0 .. raw.len - 1 :0].ptr });
+    return map;
+}
+
+test "client environment validates the full Windows block before decoding" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+    const env = try parseEnvironment(a, wide("A=中文=1\x00EMPTY=\x00=C:=C:\\dir\x00\x00"));
+    try std.testing.expectEqualStrings("中文=1", env.get("a").?);
+    try std.testing.expectEqualStrings("", env.get("EMPTY").?);
+    try std.testing.expectEqualStrings("C:\\dir", env.get("=C:").?);
+    try std.testing.expectEqual(0, (try parseEnvironment(a, &.{ 0, 0 })).count());
+    inline for (.{ "", "A=x\x00", "A=x\x00\x00B=y\x00\x00", "=x\x00\x00", "A\x00\x00", "\x00B=y\x00\x00" }) |bad|
+        try std.testing.expectError(error.InvalidRequest, parseEnvironment(a, wide(bad)));
+}
+
+fn receive(io: std.Io, pipe: H, replied: *bool, comptime dispatch: anytype) !u32 {
     var header: Header = undefined;
     try transfer(pipe, false, std.mem.asBytes(&header));
-    if (header.magic != 0x01454c4f4d524554 or header.units == 0 or header.units > 32767 or
+    if ((header.magic != normal_magic and header.magic != environment_magic) or header.units == 0 or header.units > 32767 or
         header.cwd_len == 0 or header.cwd_len > std.Io.Dir.max_path_bytes) return error.InvalidRequest;
     var pid: u32 = 0;
     if (c.GetNamedPipeClientProcessId(pipe, &pid) == 0) return error.ClientDenied;
     const client = c.OpenProcess(c.PROCESS_DUP_HANDLE | c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, pid) orelse return error.ClientDenied;
-    defer _ = c.CloseHandle(client);
+    defer if (!replied.*) {
+        _ = c.CloseHandle(client);
+    };
     var local: Identity = .{};
     var remote: Identity = .{};
     const sid = try local.query(c.GetCurrentProcess().?);
@@ -135,19 +202,24 @@ fn receive(io: std.Io, pipe: H, comptime dispatch: anytype) !u32 {
     try transfer(pipe, false, cwd);
     if (std.mem.indexOfScalar(u16, line, 0) != null or std.mem.indexOfScalar(u8, cwd, 0) != null or
         !std.unicode.wtf8ValidateSlice(cwd) or !std.fs.path.isAbsolute(cwd)) return error.InvalidRequest;
-    return dispatch(io, a, line, Peer{ .process = client, .pipe = pipe, .cwd = cwd, .handles = header.handles });
+    const environment = if (header.magic == environment_magic) try readEnvironment(pipe, a) else null;
+    return dispatch(io, a, line, Peer{ .process = client, .pipe = pipe, .cwd = cwd, .handles = header.handles, .environment = if (environment) |*env| env else null, .replied = replied });
 }
 
 var active = std.atomic.Value(usize).init(0);
 
 fn worker(io: std.Io, pipe: H, comptime dispatch: anytype) void {
     defer _ = active.fetchSub(1, .monotonic);
-    defer _ = c.CloseHandle(pipe);
     var message: []const u8 = "";
-    const code = receive(io, pipe, dispatch) catch |err| blk: {
+    var replied = false;
+    defer if (!replied) {
+        _ = c.CloseHandle(pipe);
+    };
+    const code = receive(io, pipe, &replied, dispatch) catch |err| blk: {
         message = @import("script.zig").diagnostic(err);
         break :blk 1;
     };
+    if (replied) return;
     const result = [2]u32{ code, @intCast(message.len) };
     transfer(pipe, true, std.mem.asBytes(&result)) catch return;
     transfer(pipe, true, message) catch return;
@@ -159,7 +231,8 @@ fn announce(io: std.Io, target: []const u8) !?H {
     if (std.mem.eql(u8, target, "1") or std.mem.eql(u8, target, "2")) {
         const output = if (target[0] == '1') std.Io.File.stdout() else std.Io.File.stderr();
         try output.writeStreamingAll(io, line);
-        if (c.GetFileType(output.handle) == c.FILE_TYPE_PIPE) {
+        const kind = c.GetFileType(output.handle);
+        if (kind == c.FILE_TYPE_PIPE or kind == c.FILE_TYPE_DISK) {
             _ = c.SetStdHandle(if (target[0] == '1') c.STD_OUTPUT_HANDLE else c.STD_ERROR_HANDLE, null);
             output.close(io);
         }

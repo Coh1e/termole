@@ -104,14 +104,19 @@ fn terminalDefaults(vars: *Environment.Map, cwd: ?[:0]const u16) !void {
 
 const ChildKind = union(enum) { terminal: ?[:0]const u16, redirected };
 
-fn childEnvironment(a: std.mem.Allocator, overrides: ?Environment.Map, kind: ChildKind) !?Environment.WindowsBlock {
-    if (kind == .redirected and overrides == null) return null;
+pub const ChildEnvironment = struct {
+    base: ?*const Environment.Map = null,
+    overrides: ?Environment.Map = null,
+};
+
+fn childEnvironment(a: std.mem.Allocator, env: ChildEnvironment, kind: ChildKind) !?Environment.WindowsBlock {
+    if (kind == .redirected and env.base == null and env.overrides == null) return null;
     const inherited = Environment{ .block = .global };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var vars = try inherited.createMap(arena.allocator());
+    var vars = if (env.base) |base| try base.clone(arena.allocator()) else try inherited.createMap(arena.allocator());
     if (kind == .terminal) try terminalDefaults(&vars, kind.terminal);
-    if (overrides) |extra| try vars.putAll(&extra);
+    if (env.overrides) |extra| try vars.putAll(&extra);
     vars.array_hash_map.sort(Order{ .keys = vars.keys() });
     return try vars.createWindowsBlock(a, .{});
 }
@@ -132,21 +137,24 @@ pub const InputWriter = struct {
     outstanding: usize = 0,
     stopped: bool = false,
     finishing: bool = false,
-    capacity: usize = limit,
+    diagnostics: bool,
+    diagnostic_bytes: std.atomic.Value(usize) = .init(0),
 
     fn start(pipe: H) !*InputWriter {
+        return startWriter(pipe, false);
+    }
+
+    fn startWriter(pipe: H, diagnostics: bool) !*InputWriter {
         const self = try a.create(InputWriter);
         errdefer a.destroy(self);
-        self.* = .{ .pipe = pipe, .wake = CreateEventW(null, 0, 0, null) orelse return error.PipeFailed };
+        self.* = .{ .pipe = pipe, .diagnostics = diagnostics, .wake = CreateEventW(null, 0, 0, null) orelse return error.PipeFailed };
         errdefer _ = CloseHandle(self.wake);
         self.thread = try std.Thread.spawn(.{}, pump, .{self});
         return self;
     }
 
     pub fn startDiagnostics(pipe: H) !*InputWriter {
-        const self = try start(pipe);
-        self.capacity = 256 * 1024;
-        return self;
+        return startWriter(pipe, true);
     }
 
     pub fn enqueue(self: *InputWriter, bytes: []const u8) !void {
@@ -154,7 +162,8 @@ pub const InputWriter = struct {
         AcquireSRWLockExclusive(&self.lock);
         defer ReleaseSRWLockExclusive(&self.lock);
         if (self.stopped or self.finishing) return error.WriteFailed;
-        if (bytes.len > self.capacity - self.outstanding) return error.InputQueueFull;
+        const capacity: usize = if (self.diagnostics) 256 * 1024 else limit;
+        if (bytes.len > capacity - self.outstanding) return error.InputQueueFull;
         const empty = self.pending.items.len == 0;
         try self.pending.appendSlice(a, bytes);
         if (empty and SetEvent(self.wake) == 0) {
@@ -180,7 +189,20 @@ pub const InputWriter = struct {
             if (!stopped) std.mem.swap(std.ArrayList(u8), &batch, &self.pending);
             ReleaseSRWLockExclusive(&self.lock);
             if (stopped) return;
-            Session.writeAll(self.pipe, batch.items) catch return;
+            if (!self.diagnostics) {
+                Session.writeAll(self.pipe, batch.items) catch return;
+            } else {
+                // A single large synchronous write can remain pending while
+                // the reader consumes several pipe buffers. Report progress
+                // only after bytes have actually reached the pipe.
+                var remaining = batch.items;
+                while (remaining.len != 0) {
+                    const n = @min(4096, remaining.len);
+                    Session.writeAll(self.pipe, remaining[0..n]) catch return;
+                    _ = self.diagnostic_bytes.fetchAdd(n, .monotonic);
+                    remaining = remaining[n..];
+                }
+            }
             AcquireSRWLockExclusive(&self.lock);
             self.outstanding -= batch.items.len;
             const finished = self.finishing and self.outstanding == 0;
@@ -195,7 +217,15 @@ pub const InputWriter = struct {
         self.finishing = true;
         ReleaseSRWLockExclusive(&self.lock);
         _ = SetEvent(self.wake);
-        _ = WaitForSingleObject(self.thread.getHandle(), 250);
+        // Keep the stalled-reader deadline, but let a draining reader
+        // finish. Bound shutdown even when progress is extremely slow.
+        var sent = self.diagnostic_bytes.load(.monotonic);
+        for (0..8) |_| {
+            if (WaitForSingleObject(self.thread.getHandle(), 250) != 258) break;
+            const current = self.diagnostic_bytes.load(.monotonic);
+            if (current == sent) break;
+            sent = current;
+        }
         self.destroy();
     }
 
@@ -287,10 +317,10 @@ pub const Session = struct {
     }
 
     pub fn launch(allocator: std.mem.Allocator, command: []const u8, cols: u16, rows: u16, sink: anytype, streams: ?AppletStreams, directory: ?[]const u8, environment: ?Environment.Map) !Session {
-        return launchWithLogin(allocator, command, cols, rows, sink, streams, directory, environment, false, .{});
+        return launchWithLogin(allocator, command, cols, rows, sink, streams, directory, .{ .overrides = environment }, false, .{});
     }
 
-    pub fn launchWithLogin(allocator: std.mem.Allocator, command: []const u8, cols: u16, rows: u16, sink: anytype, streams: ?AppletStreams, directory: ?[]const u8, environment: ?Environment.Map, login: bool, owners: Owners) !Session {
+    pub fn launchWithLogin(allocator: std.mem.Allocator, command: []const u8, cols: u16, rows: u16, sink: anytype, streams: ?AppletStreams, directory: ?[]const u8, environment: ChildEnvironment, login: bool, owners: Owners) !Session {
         const size = try geometry(cols, rows);
         if (command.len == 0 or std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCommand;
         const shell = if (login and streams == null) try loginCommand(allocator, command) else null;
@@ -481,6 +511,40 @@ test "a broken input pipe rejects further sends and still joins" {
     try std.testing.expectError(error.WriteFailed, writer.enqueue("second"));
 }
 
+test "diagnostic shutdown preserves a stream while its reader keeps making progress" {
+    var read: H = undefined;
+    var write: H = undefined;
+    if (CreatePipe(&read, &write, null, 4096) == 0) return error.PipeFailed;
+    defer _ = CloseHandle(read);
+    const closer = struct {
+        fn finish(writer: *InputWriter, pipe: H) void {
+            writer.finishDiagnostics();
+            _ = CloseHandle(pipe);
+        }
+    };
+    const expected = try std.testing.allocator.alloc(u8, 4096 * 12);
+    defer std.testing.allocator.free(expected);
+    for (expected, 0..) |*byte, i| byte.* = @truncate(i / 4096);
+    const thread = blk: {
+        errdefer _ = CloseHandle(write);
+        const writer = try InputWriter.startDiagnostics(write);
+        errdefer writer.finishDiagnostics();
+        try writer.enqueue(expected);
+        break :blk try std.Thread.spawn(.{}, closer.finish, .{ writer, write });
+    };
+    defer thread.join();
+    var buf: [4096]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < expected.len) {
+        Sleep(40);
+        var n: u32 = 0;
+        if (ReadFile(read, &buf, buf.len, &n, null) == 0 or n == 0) break;
+        try std.testing.expectEqualSlices(u8, expected[offset..][0..n], buf[0..n]);
+        offset += n;
+    }
+    try std.testing.expectEqual(expected.len, offset);
+}
+
 test "diagnostic writer drains complete records in order and bounds a stalled pipe" {
     var read: H = undefined;
     var write: H = undefined;
@@ -664,7 +728,7 @@ test "terminal identity is isolated from the outer console" {
     const pwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(pwd);
     try std.testing.expectEqualStrings(pwd, vars.get("pwd").?);
-    try std.testing.expect(try childEnvironment(a, null, .redirected) == null);
+    try std.testing.expect(try childEnvironment(a, .{}, .redirected) == null);
 }
 
 test "concurrent sessions receive independent inherited Unicode environments" {
@@ -674,7 +738,7 @@ test "concurrent sessions receive independent inherited Unicode environments" {
     const key = "TERMOLE_TEST_64C87B";
     try env.put(key, "first中文");
     try env.put("TERMOLE_EMPTY", "");
-    const block = (try childEnvironment(a, env, .{ .terminal = null })).?;
+    const block = (try childEnvironment(a, .{ .overrides = env }, .{ .terminal = null })).?;
     defer block.deinit(a);
     var check = Environment.Map.init(a);
     defer check.deinit();
@@ -885,9 +949,9 @@ test "startup rejects either exited owner before resuming the command" {
         .{ .caller = exited.process, .client = live },
     };
     for (owners) |pair| {
-        try std.testing.expectError(error.CallerExited, Session.launchWithLogin(a, "cmd.exe /d /q /c exit 3", 80, 24, &sink, null, null, null, false, pair));
+        try std.testing.expectError(error.CallerExited, Session.launchWithLogin(a, "cmd.exe /d /q /c exit 3", 80, 24, &sink, null, null, .{}, false, pair));
     }
-    var next = try Session.launchWithLogin(a, "cmd.exe /d /q /c exit 7", 80, 24, &sink, null, null, null, false, .{ .client = live });
+    var next = try Session.launchWithLogin(a, "cmd.exe /d /q /c exit 7", 80, 24, &sink, null, null, .{}, false, .{ .client = live });
     defer next.close();
     try std.testing.expectEqual(7, try next.wait(5000));
 }
@@ -1147,14 +1211,14 @@ pub const External = struct {
     }
 
     pub fn startWithInput(command: []const u8, directory: ?[]const u8, bytes: ?[]const u8) !External {
-        return spawn(command, directory, bytes, false, null);
+        return spawn(command, directory, bytes, false, .{});
     }
 
     pub fn startStream(command: []const u8, directory: ?[]const u8) !External {
-        return spawn(command, directory, "", true, null);
+        return spawn(command, directory, "", true, .{});
     }
 
-    pub fn spawn(command: []const u8, directory: ?[]const u8, bytes: ?[]const u8, streaming: bool, environment: ?Environment.Map) !External {
+    pub fn spawn(command: []const u8, directory: ?[]const u8, bytes: ?[]const u8, streaming: bool, environment: ChildEnvironment) !External {
         var reader: H = undefined;
         var writer: ?H = null;
         if (bytes) |data| {
@@ -1604,6 +1668,7 @@ pub const Pipes = struct {
         data: *anyopaque,
         notify: *const fn (*anyopaque, ?u32) void,
     };
+    client_environment: ?*const Environment.Map = null,
     reporter: ?Reporter = null,
     stop: ?H = null,
     workers: std.ArrayList(std.Thread) = .empty,
@@ -1652,7 +1717,7 @@ pub const Pipes = struct {
             .ready = CreateEventW(null, 1, 0, null) orelse return error.PipeFailed,
             .command = command,
             .directory = directory,
-            .environment = environment,
+            .environment = .{ .base = self.client_environment, .overrides = environment },
             .streams = .{ reader, nul, nul },
         };
         defer _ = CloseHandle(launch.ready);
@@ -1670,7 +1735,7 @@ pub const Pipes = struct {
         ready: H,
         command: []const u8,
         directory: ?[]const u8,
-        environment: ?Environment.Map,
+        environment: ChildEnvironment,
         streams: [3]H,
         failure: ?anyerror = null,
 
@@ -1742,7 +1807,7 @@ test "closing Pipe cancels a blocked write while the reader remains open" {
     try std.testing.expectError(error.SpawnFailed, pipes.start("termole-missing-pipe-recipient.exe", &.{}, null, null));
 }
 
-fn spawnRedirected(command: []const u8, directory: ?[]const u8, streams: [3]H, job: ?H, environment: ?Environment.Map) !H {
+fn spawnRedirected(command: []const u8, directory: ?[]const u8, streams: [3]H, job: ?H, environment: ChildEnvironment) !H {
     const a = std.heap.page_allocator;
     if (command.len == 0 or command.len > 32767 * 3 or std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCommand;
     const line = try std.unicode.utf8ToUtf16LeAllocZ(a, command);

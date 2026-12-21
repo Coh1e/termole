@@ -191,11 +191,22 @@ pub const Chord = struct {
                 return symbol[0];
             }
         }
-        if (s.len >= 2 and s.len <= 3 and std.ascii.toUpper(s[0]) == 'F') {
-            const n = std.fmt.parseInt(u8, s[1..], 10) catch return error.InvalidKey;
-            if (n >= 1 and n <= 24) return 0x70 + n - 1;
+        // XKB's left and right function banks alias F11–F20 and F21–F35.
+        // Windows virtual keys stop at F24.
+        if (s.len >= 2 and s.len <= 3) {
+            const bank = std.ascii.toUpper(s[0]);
+            if (bank == 'F' or bank == 'L' or bank == 'R') {
+                const n = std.fmt.parseInt(u8, s[1..], 10) catch return error.InvalidKey;
+                if (n == 0 or (bank != 'F' and s[1] == '0')) return error.InvalidKey;
+                if (bank == 'F' and n <= 24) return 0x70 + n - 1;
+                if (bank == 'L' and n <= 10) return 0x7a + n - 1;
+                if (bank == 'R' and n <= 4) return 0x84 + n - 1;
+                return error.InvalidKey;
+            }
         }
         const named = .{
+            .quoteleft = 192,
+            .quoteright = 222,
             .BackSpace = 8,
             .Tab = 9,
             .Return = 13,
@@ -439,7 +450,34 @@ fn match(comptime A: type, lists: []const []const Chord, key: Chord) ?A {
     return null;
 }
 
+test "XKB quote and function bank names share binding identities" {
+    for (1..15) |n| {
+        var alias: [20]u8 = undefined;
+        var canonical: [20]u8 = undefined;
+        const bank = if (n <= 10) try std.fmt.bufPrint(&alias, "Control+L{d}", .{n}) else try std.fmt.bufPrint(&alias, "Control+R{d}", .{n - 10});
+        const key = try std.fmt.bufPrint(&canonical, "Control+F{d}", .{n + 10});
+        try std.testing.expectEqual(try Chord.parse(key), try Chord.parse(bank));
+    }
+    try std.testing.expectEqual(try Chord.parse("grave"), try Chord.parse("quoteleft"));
+    try std.testing.expectEqual(try Chord.parse("Shift+apostrophe"), try Chord.parse("Shift+quoteright"));
+    for ([_][]const u8{ "L0", "L01", "L11", "R0", "R5", "F25" }) |bad|
+        try std.testing.expectError(error.InvalidKey, Chord.parse(bad));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var bindings = Bindings{};
+    try bindings.setText(arena.allocator(), "same", "Control+F24 Control+R4");
+    try std.testing.expectError(error.DuplicateBinding, bindings.validate());
+}
+
 test "OEM aliases normalize shift and keypad keys have separate binding identities" {
+    for ([_][]const u8{ "Prior", "Next", "KP_Prior", "KP_Next" }, [_][]const u8{ "Page_Up", "Page_Down", "KP_Page_Up", "KP_Page_Down" }, 0..) |alias, canonical, i| {
+        const chord = try Chord.parse(alias);
+        try std.testing.expectEqual(try Chord.parse(canonical), chord);
+        try std.testing.expectEqual(i >= 2, chord.keypad);
+    }
+    for ([_][]const u8{ "colon", "plus", "less", "underscore", "greater", "question", "asciitilde", "braceleft", "bar", "braceright", "quotedbl", "exclam", "at", "numbersign", "dollar", "percent", "asciicircum", "ampersand", "asterisk", "parenleft", "parenright" }, [_]u8{ 186, 187, 188, 189, 190, 191, 192, 219, 220, 221, 222, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0' }) |alias, vk| {
+        try std.testing.expectEqual(Chord{ .vk = vk, .shift = true }, try Chord.parse(alias));
+    }
     try std.testing.expectEqual(try Chord.parse("Shift+Tab"), try Chord.parse("ISO_Left_Tab"));
     try std.testing.expectError(error.ReservedKey, Chord.parse("Alt+ISO_Left_Tab"));
     try std.testing.expectEqual(Chord{ .ctrl = true, .vk = 0xb0 }, try Chord.parse("Control+XF86AudioNext"));

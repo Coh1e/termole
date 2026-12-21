@@ -20,9 +20,10 @@ working_directory: ?[]const u8 = null,
 // Stable launch base for relative changes made by hosted script callbacks.
 client_directory: ?[]const u8 = null,
 environment: ?std.process.Environ.Map = null,
+client_environment: ?*const std.process.Environ.Map = null,
 initial_size: ?WindowSize = null,
 resize_by_cells: bool = true,
-resize_keep_grid: bool = false,
+resize_keep_grid: bool = true,
 resize_delay_ms: u32 = 100,
 workers: ?u32 = null,
 initial_mode: WindowMode = .windowed,
@@ -86,15 +87,16 @@ indicator_format: []const u16 = &.{},
 cursor_style: @import("vt").grid.CursorStyle = .block,
 cursor_blink: bool = false,
 blink_rate: u32 = 500,
-unfocused_style: enum { unchanged, hollow, none } = .unchanged,
+unfocused_style: enum { unchanged, hollow, none } = .hollow,
 beam_thickness: Thickness = .{ .size = 1.5 },
 underline_thickness: ?Thickness = null,
-url_letters: []const u8 = "SADFJKLEWCMPGH",
+url_letters: []const u16 = std.unicode.utf8ToUtf16LeStringLiteral("SADFJKLEWCMPGH"),
 url_regex: ?[:0]const u8 = null,
+url_launch: ?[]const u8 = null,
 rules: @import("regex.zig").Rules = .{},
 uppercase_insert: bool = true,
-url_style: @import("vt").grid.Underline = .single,
-osc8_underline: enum { always, @"url-mode" } = .always,
+url_style: @import("vt").grid.Underline = .dotted,
+osc8_underline: enum { always, @"url-mode" } = .@"url-mode",
 bell_system: bool = true,
 bell_urgent: bool = false,
 bell_visual: bool = false,
@@ -159,6 +161,29 @@ pub const FaceStyle = struct {
     weight: Weight = .regular,
     slant: Slant = .roman,
     antialias: bool = true,
+    features: [16]Feature = @splat(.{}),
+    feature_count: u8 = 0,
+
+    pub const Feature = struct { tag: u32 = 0, value: u32 = 0 };
+
+    fn addFeature(self: *FaceStyle, text: []const u8) !void {
+        if (text.len < 4 or (text.len != 4 and (text.len < 6 or text[4] != '='))) return error.InvalidFont;
+        for (text[0..4]) |ch| if (!std.ascii.isAlphanumeric(ch)) return error.InvalidFont;
+        const tag = std.mem.readInt(u32, text[0..4], .little);
+        const value = if (text.len == 4) 1 else blk: {
+            for (text[5..]) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidFont;
+            break :blk std.fmt.parseInt(u32, text[5..], 10) catch return error.InvalidFont;
+        };
+        for (self.features[0..self.feature_count]) |*feature| {
+            if (feature.tag == tag) {
+                feature.value = value;
+                return;
+            }
+        }
+        if (self.feature_count == self.features.len) return error.InvalidFont;
+        self.features[self.feature_count] = .{ .tag = tag, .value = value };
+        self.feature_count += 1;
+    }
 
     pub fn variant(self: FaceStyle, index: usize) FaceStyle {
         var result = self;
@@ -198,12 +223,16 @@ fn parseFace(options: []const u8) !FaceOptions {
         } else if (std.mem.startsWith(u8, part, "slant=") and slant == null) {
             const name = part["slant=".len..];
             slant = if (eq(u8, name, "normal")) .roman else std.meta.stringToEnum(FaceStyle.Slant, name) orelse return error.InvalidFont;
+        } else if (std.mem.startsWith(u8, part, "fontfeatures=")) {
+            try spec.style.addFeature(part["fontfeatures=".len..]);
         } else if (std.mem.startsWith(u8, part, "antialias=") and antialias == null) {
             const name = part["antialias=".len..];
             antialias = if (eq(u8, name, "true")) true else if (eq(u8, name, "false")) false else return error.InvalidFont;
         } else return error.InvalidFont;
     }
-    spec.style = .{ .weight = weight orelse .regular, .slant = slant orelse .roman, .antialias = antialias orelse true };
+    spec.style.weight = weight orelse .regular;
+    spec.style.slant = slant orelse .roman;
+    spec.style.antialias = antialias orelse true;
     return spec;
 }
 
@@ -391,15 +420,36 @@ pub const Source = struct {
     js_path: ?[]const u8 = null,
     working_directory: ?[]const u8 = null,
     client_directory: ?[]const u8 = null,
+    client_environment: ?*const std.process.Environ.Map = null,
+    no_wait: bool = false,
     initial_size: ?WindowSize = null,
     initial_mode: ?WindowMode = null,
+
+    // Resolve once per window. A missing file is optional only at startup:
+    // losing an active configuration during reload must preserve the session.
+    pub fn discover(self: *Source, arena: std.mem.Allocator) !void {
+        if (self.path != null) return;
+        const env = std.process.Environ{ .block = .global };
+        const root = env.getWindows(std.unicode.utf8ToUtf16LeStringLiteral("APPDATA")) orelse return;
+        if (root.len == 0) return;
+        const base = try std.unicode.wtf16LeToWtf8Alloc(arena, root);
+        // Reject relative and current-drive-rooted paths, even with a valid cwd.
+        if (!std.fs.path.isAbsolute(base) or (std.fs.path.isSep(base[0]) and
+            (base.len < 2 or !std.fs.path.isSep(base[1])))) return error.InvalidAppDataPath;
+        const path = try std.fs.path.join(arena, &.{ base, "Termole", "termole.toml" });
+        _ = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        self.path = path;
+    }
 
     pub fn reloadable(self: Source) bool {
         return self.path != null or self.js_path != null or self.overrides.len != 0;
     }
 
     pub fn load(self: Source, arena: std.mem.Allocator, runtime: *Runtime) !Config {
-        var cfg = Config{};
+        var cfg = Config{ .client_environment = self.client_environment };
         if (self.path) |path| {
             var loader = Loader{ .io = self.io, .arena = arena };
             try loader.file(&cfg, path);
@@ -566,8 +616,9 @@ pub fn callbackUpdate(self: *const Config, io: std.Io, arena: std.mem.Allocator)
     cfg.notification_action = try notify.cloneTemplate(arena, cfg.notification_action);
     cfg.notification_close = try notify.cloneTemplate(arena, cfg.notification_close);
     cfg.shell = try arena.dupe(u8, cfg.shell);
-    cfg.url_letters = try arena.dupe(u8, cfg.url_letters);
+    cfg.url_letters = try arena.dupe(u16, cfg.url_letters);
     if (cfg.url_regex) |pattern| cfg.url_regex = try arena.dupeSentinel(u8, pattern, 0);
+    if (cfg.url_launch) |launch| cfg.url_launch = try arena.dupe(u8, launch);
     cfg.word_breaks = try arena.dupe(u32, cfg.word_breaks);
     cfg.indicator_format = try arena.dupe(u16, cfg.indicator_format);
     if (cfg.bell_command) |command| cfg.bell_command = try arena.dupe(u8, command);
@@ -848,6 +899,23 @@ pub const Value = union(enum) {
     }
 };
 
+extern fn u_charType(cp: i32) i8;
+extern fn u_hasBinaryProperty(cp: i32, property: i32) i8;
+
+pub fn labelUnit(cp: u21) ?u16 {
+    if (cp < 128) return if (cp > 32 and cp < 127) std.ascii.toUpper(@intCast(cp)) else null;
+    if (cp > 0xffff) return null;
+    // ICU UCharCategory: exclude marks, separators, controls, formats,
+    // private-use and surrogate code points. Labels are single visible keys.
+    switch (u_charType(cp)) {
+        0, 6...8, 12...18 => return null,
+        else => {},
+    }
+    const extended_pictographic = 64;
+    if (u_hasBinaryProperty(cp, extended_pictographic) != 0) return null;
+    return @intCast(cp);
+}
+
 pub fn set(cfg: *Config, arena: std.mem.Allocator, section: []const u8, key: []const u8, value: Value) !void {
     const main = eq(u8, section, "main");
     const term = main and eq(u8, key, "term");
@@ -1067,21 +1135,31 @@ pub fn set(cfg: *Config, arena: std.mem.Allocator, section: []const u8, key: []c
             cfg.notifications = value.boolean;
         } else return error.UnknownSetting;
     } else if (eq(u8, section, "url")) {
-        if (eq(u8, key, "regex")) {
+        if (eq(u8, key, "launch")) {
+            const template = try value.text();
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            _ = try @import("regex.zig").urlCommand(scratch.allocator(), template, "https://a");
+            cfg.url_launch = try arena.dupe(u8, template);
+        } else if (eq(u8, key, "regex")) {
             const pattern = try arena.dupeSentinel(u8, try value.text(), 0);
             var engine = try @import("regex.zig").Engine.init(pattern);
             engine.deinit();
             cfg.url_regex = pattern;
         } else if (eq(u8, key, "label-letters")) {
             const text = try value.text();
-            if (text.len < 2 or text.len > 36) return error.InvalidLabelLetters;
-            var letters: [36]u8 = undefined;
-            for (text, 0..) |ch, i| {
-                const upper = std.ascii.toUpper(ch);
-                if (!std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, letters[0..i], upper) != null) return error.InvalidLabelLetters;
-                letters[i] = upper;
+            var letters: [36]u16 = undefined;
+            var count: usize = 0;
+            const view = std.unicode.Utf8View.init(text) catch return error.InvalidLabelLetters;
+            var it = view.iterator();
+            while (it.nextCodepoint()) |cp| {
+                const unit = labelUnit(cp) orelse return error.InvalidLabelLetters;
+                if (count == letters.len or std.mem.indexOfScalar(u16, letters[0..count], unit) != null) return error.InvalidLabelLetters;
+                letters[count] = unit;
+                count += 1;
             }
-            cfg.url_letters = try arena.dupe(u8, letters[0..text.len]);
+            if (count < 2) return error.InvalidLabelLetters;
+            cfg.url_letters = try arena.dupe(u16, letters[0..count]);
         } else if (eq(u8, key, "style")) {
             cfg.url_style = std.meta.stringToEnum(@TypeOf(cfg.url_style), try value.text()) orelse return error.InvalidUrlStyle;
         } else if (eq(u8, key, "osc8-underline")) {
@@ -1395,8 +1473,12 @@ test "interactive resizing accepts only integer delays and boolean switches" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cfg = try parse(a, "[main]\nresize-delay-ms=0\nresize-by-cells=false\nresize-keep-grid=true");
-    try std.testing.expect(cfg.resize_delay_ms == 0 and !cfg.resize_by_cells and cfg.resize_keep_grid);
+    const defaults = try parse(a, "");
+    try std.testing.expect(defaults.resize_delay_ms == 100 and defaults.resize_by_cells and defaults.resize_keep_grid);
+    const cfg = try parse(a, "[main]\nresize-delay-ms=0\nresize-by-cells=false\nresize-keep-grid=false");
+    try std.testing.expect(cfg.resize_delay_ms == 0 and !cfg.resize_by_cells and !cfg.resize_keep_grid);
+    try std.testing.expect((try parse(a, "[main]\nresize-keep-grid=true")).resize_keep_grid);
+    try std.testing.expectError(error.InvalidType, parse(a, "[main]\nresize-keep-grid=1"));
     for ([_][]const u8{ "-1", "2.5", "2147483648" }) |bad| try std.testing.expectError(error.InvalidResizeDelay, parse(a, try std.fmt.allocPrint(a, "[main]\nresize-delay-ms={s}", .{bad})));
     try std.testing.expectError(error.InvalidType, parse(a, "[main]\nresize-by-cells=1"));
 }
@@ -1629,6 +1711,36 @@ test "working directory resolves after TOML, JavaScript and CLI overrides" {
     try std.testing.expectError(error.InvalidWorkingDirectory, src.load(a, &rt));
 }
 
+test "offscreen Direct2D fontfeatures validate tags, values and reload differences" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var cfg = Config{};
+    const input = "Consolas:fontfeatures=ss01:fontfeatures=cv01=1:fontfeatures=cv06=2:fontfeatures=ss01=0,Calibri:fontfeatures=onum";
+    try cfg.set(a, "main", "font", .{ .str = input });
+    const previous = cfg;
+    try std.testing.expectEqual(3, cfg.font_style.feature_count);
+    try std.testing.expectEqual(0, cfg.font_style.features[0].value);
+    try std.testing.expectEqual(2, cfg.font_style.features[2].value);
+    try std.testing.expectEqual(1, cfg.font_overrides[0].?.style.feature_count);
+    try cfg.set(a, "main", "font", .{ .str = input });
+    try std.testing.expect(cfg.sameFonts(&previous));
+    inline for (.{ "abc", "abcd=", "abcd=-1", "abcde", "abcd=4294967296", "ab?d", "abcd=1_2" }) |bad|
+        try std.testing.expectError(error.InvalidFont, cfg.set(a, "main", "font", .{ .str = "Consolas:fontfeatures=" ++ bad }));
+    try std.testing.expect(cfg.sameFonts(&previous));
+    try cfg.set(a, "main", "font", .{ .str = input ++ ":fontfeatures=onum=0" });
+    try std.testing.expect(!cfg.sameFonts(&previous));
+    var style = FaceStyle{};
+    for (0..style.features.len) |i| {
+        var tag = "ss00".*;
+        tag[2] += @intCast(i / 10);
+        tag[3] += @intCast(i % 10);
+        try style.addFeature(&tag);
+    }
+    try style.addFeature("ss01=0");
+    try std.testing.expectError(error.InvalidFont, style.addFeature("cv01"));
+}
+
 test "font pixel units survive family replacement and trigger remeasurement" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1711,23 +1823,40 @@ test "bell options and notification focus policy validate before replacement" {
     try std.testing.expectError(error.InvalidAlpha, parse(a, "[colors]\nflash-alpha=1.01"));
 }
 
-test "URL configuration validates label alphabet, underline policy and color" {
+test "URL labels launch template validates before replacing active settings" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
-    var cfg = try parse(a, "[url]\nlabel-letters='zX'\nstyle='dotted'\nosc8-underline='url-mode'\n[colors]\nurls='ff0088'");
-    try std.testing.expectEqualStrings("ZX", cfg.url_letters);
-    try std.testing.expect(cfg.url_style == .dotted and cfg.osc8_underline == .@"url-mode" and cfg.dark.url_color.?.b == 136);
+    var cfg = try parse(a, "[url]\nlaunch='browser.exe --open ${url}'");
+    for ([_][]const u8{ "browser.exe", "${url} arg", "browser.exe --url=${url}", "browser.exe\n${url}", "browser.exe ${match}" }) |bad|
+        try std.testing.expectError(error.InvalidCommand, cfg.set(a, "url", "launch", .{ .str = bad }));
+    try std.testing.expectEqualStrings("browser.exe --open ${url}", cfg.url_launch.?);
+    const long: [32767]u8 = @splat('x');
+    try std.testing.expectError(error.InvalidCommand, @import("regex.zig").urlCommand(a, cfg.url_launch.?, &long));
+}
+
+test "URL labels validate BMP characters, underline policy and color" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var cfg = try parse(a, "[url]\nlabel-letters='zX'\nstyle='single'\nosc8-underline='always'\n[colors]\nurls='ff0088'");
+    const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expectEqualSlices(u16, wide("ZX"), cfg.url_letters);
+    try std.testing.expect(cfg.url_style == .single and cfg.osc8_underline == .always and cfg.dark.url_color.?.b == 136);
     try std.testing.expectError(error.ExpectedString, parse(a, "[url]\nlabel-letters=''"));
-    for ([_][]const u8{ "a", "aA", "22", "a!", "ab cd", "中文" }) |bad|
+    for ([_][]const u8{ "a", "aA", "22", "ab cd", "ä", "éé", "a😄", "a☀", "x\u{301}", "x\u{200b}", "x\u{3000}", "abcdefghijklmnopqrstuvwxyz0123456789!" }) |bad|
         try std.testing.expectError(error.InvalidLabelLetters, cfg.set(a, "url", "label-letters", .{ .str = bad }));
-    try std.testing.expectEqualStrings("ZX", cfg.url_letters);
+    try std.testing.expectEqualSlices(u16, wide("ZX"), cfg.url_letters);
+    try cfg.set(a, "url", "label-letters", .{ .str = "äéÄ!中文a" });
+    try std.testing.expectEqualSlices(u16, wide("äéÄ!中文A"), cfg.url_letters);
     try cfg.set(a, "url", "label-letters", .{ .str = "a2" });
-    try std.testing.expectEqualStrings("A2", cfg.url_letters);
+    try std.testing.expectEqualSlices(u16, wide("A2"), cfg.url_letters);
     try std.testing.expectError(error.InvalidUrlStyle, parse(a, "[url]\nstyle='bold'"));
     try std.testing.expectError(error.InvalidUrlUnderline, parse(a, "[url]\nosc8-underline='never'"));
     try std.testing.expectError(error.MissingCapture, parse(a, "[url]\nregex='https?://test'"));
     try std.testing.expectError(error.UnknownRegexClass, parse(a, "[url]\nregex='([[:wrong:]])'"));
+    try std.testing.expectError(error.InvalidRegex, parse(a, "[url]\nregex='([[.ab.]])'"));
+    try std.testing.expectError(error.InvalidRegex, parse(a, "['regex:bad']\nregex='([[=a=]-z])'"));
 }
 
 test "cursor defaults and blink settings are validated before reload" {

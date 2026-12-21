@@ -4,9 +4,9 @@
 
 Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，也可以从脚本打开交互窗口，通过 Applet 收发数据并取得退出状态。
 
-## 下载并运行 v0.2.1
+## 下载并运行 v0.2.2
 
-[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.1/termole.exe)
+[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.2/termole.exe)
 
 只需下载这一个文件，双击即可打开默认 Shell。无需安装或解压。目标系统为 Windows 10 1809 及以上版本（x64），已在 Windows 11 x64 验证，Windows 10 1809 和早期 Windows 11 尚未实机验证。
 
@@ -22,7 +22,7 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 交互式 CMD 需要等待进程结束时，请用 `start "" /wait termole.exe -- cmd.exe`。在 PowerShell 中可用 `(Start-Process .\termole.exe -ArgumentList "--","cmd.exe" -Wait -PassThru).ExitCode`。脚本调用 Applet 时请直接启动进程，连接标准流并等待进程结束。
 
-[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.1) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.1/PLAN.md)
+[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.2) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.2/docs/plan/parity/results.md)
 
 ## 构建和测试 Zig 版
 
@@ -36,16 +36,26 @@ zig build test install
 
 单文件发布只取 `zig-single\bin\termole.exe`。离线回放工具通过 `zig build replay` 调用。
 
+使用 ncurses 的程序需要在运行该程序的环境中找到对应的 terminfo 条目。可选步骤 `zig build terminfo` 使用 PATH 中的 `tic`，将 foot 1.28.0 的 `foot` 和 `foot-direct` 编译到 `zig-out\share\terminfo`。也可以指定编译器和安装前缀。
+
+~~~powershell
+zig build terminfo "-Dtic=C:\Program Files\Git\usr\bin\tic.exe" -p zig-info
+~~~
+
+在目标环境中用 `infocmp foot` 或 `infocmp foot-direct` 确认条目可用，再设置 `[main] term`。一般选 `foot`，它声明 256 色，应用仍可直接输出真彩色。需要通过颜色索引指定 24 位 RGB 时可选 `foot-direct`。远端缺少条目时，可在远端用 `tic -x -o "$HOME/.terminfo" -e foot,foot-direct foot.info` 编译仓库中的 `third_party/foot/foot.info`。本地构建不会更改远端或系统数据库。
+
 以下专项测试可单独运行。
 
+- `zig build test-desktop` 在已解锁的 Windows 11 桌面上移动系统鼠标，拖动测试窗口右下角，并用 ConPTY 子进程核对行列数。运行时请暂停鼠标操作，单独执行此命令。测试还会采样窗口下方黑白条纹的合成效果，记录静止窗口 5 秒内的进程 CPU 时间。系统“透明效果”开启时检查 Acrylic 模糊，关闭时检查普通透明回退。命令本身不会修改系统设置。默认套件不运行此项。
+- `zig build test-clipboard` 单独检查原生剪贴板延迟渲染和焦点变化时的授权失效。此项需要创建具名私有窗口站的权限，普通账户可能收到 Windows 错误 5。默认套件仅模拟这一回调，不会执行独立的原生测试。
 - `zig build test-vt` 运行 VT 单元测试和真实 ConPTY 协议探针。
 - `zig build test-input` 检查日志自动着色、URL 标签、正则匹配、高精度滚轮的累积和方向切换。键盘测试向窗口处理函数传入固定的修饰键状态和按键消息，由真实 ConPTY 子进程核对收到的字节。完整测试已包含这些用例，请分开运行两个命令，以免窗口争抢焦点。
 - `zig build test-script` 检查 QuickJS 模块、脚本重载、事件、定时器、外部进程和本地 HTTP 请求。
 - `zig build test-render` 用 Direct2D 在内存位图中检查文字压缩、矩形选区、链接下划线和 Sixel 边界，覆盖开启和关闭伽马校正两种设置。该测试不涉及桌面合成和窗口呈现。
-- `zig build test-hosted` 启动真实窗口和子进程，检查 Server 会话隔离、Applet 双向字节流、热重载、Pipe、搜索和脚本控制。测试会短暂打开确认框、系统菜单并进入键盘移动窗口模式，自动检查退出清理，无需手动操作。此步骤跳过桌面截图，不能验证渲染效果。
+- `zig build test-hosted` 在独立的 Windows 桌面上启动真实窗口和子进程，检查 Server 会话隔离、Applet 双向字节流、热重载、Pipe、搜索和脚本控制。确认框、系统菜单和键盘移动窗口都在该桌面内操作，不切换用户桌面。此步骤不检查渲染像素。
 - `zig build test-applet-reload` 启动两个 Applet，连续重载脚本两次，核对任务 ID、二进制输出、写入完成通知、EOF、诊断和退出码。每次执行都会重新启动测试进程。
 
-完整的 `zig build test` 包含窗口像素检查，需在可用的交互式桌面上运行。集成测试会记录 Sixel 截图失败并继续检查后续交互，最终仍报告失败。
+完整的 `zig build test` 需要已解锁的交互式桌面。托管交互用例在单独的 Windows 桌面运行，避免用户输入混入快捷键与字节流测试。活动桌面另行检查 Applet 收到 EOF 后、热重载后及保留终端窗口中的 Sixel 和反色像素。任一组失败都会使完整测试失败。
 
 示例先写入 `old`，再回到行首、擦除并写入 `new`，预期输出为 `new`。回放工具使用 80 列、24 行的网格，在标准输入结束后输出纯文本，供开发测试使用。它不会启动 Shell 或打开窗口。
 
@@ -73,7 +83,7 @@ zig build test install
 
 在 `[main]` 中设置 `word-delimiters = "[]/。"` 可替换默认标点分隔符。此时双击上例中的文件名会选中 `name.txt`。Unicode 空白字符始终作为分隔符，设为 `""` 可只按空白分隔。也可用 `termole.set("main.word-delimiters", "[]/。")` 动态修改。
 
-按住 Ctrl+Shift 左键单击链接可查看实际目标，确认后由系统打开 HTTP(S) 地址，默认选择“否”。按住 Ctrl+Shift 右键单击可复制目标。OSC 8 链接带下划线，目标可以与显示文字不同。普通文本中的 ASCII HTTP(S) 地址也可点击，识别范围限于可见区域，支持自动折行。
+按住 Ctrl+Shift 左键单击链接可查看实际目标，确认后由系统打开 HTTP(S) 地址，默认选择“否”。按住 Ctrl+Shift 右键单击可复制目标。OSC 8 链接的目标可以与显示文字不同。下划线是否显示不影响点击和复制。普通文本中的 ASCII HTTP(S) 地址也可点击，识别范围限于可见区域，支持自动折行。
 
 默认的鼠标复制和键盘复制标签还识别以 `www.`、`mailto:`、`ftp://`、`file:`、`ssh:`、`git://`、`tel:`、`magnet:`、`ipfs://`、`ipns://`、`gemini://`、`gopher://`、`news:` 开头的 ASCII 地址。复制时保留地址内成对的圆括号、方括号和引号。含双引号的地址只可复制。
 
@@ -83,13 +93,19 @@ zig build test install
 
 程序用 OSC 8 把链接分成多段时，具有相同非空 `id` 和相同目标地址的片段只在首个可见位置显示标签。相同 `id` 指向不同地址时，各地址仍可单独选择。矩形属性修改和反色操作会保留原有链接标识。
 
-当前 VT 核心接受的 OSC 8 参数和目标地址合计最多 2046 字节，其中包括 `id=` 等参数名。超限消息结束时会关闭之前的链接，后续文字不会沿用旧地址。
+当前源码按需扩展 OSC 8 缓冲区。超过 VT 核心 2046 字节限制时，终端单独保存长地址和长标识，相同内容只保存一次。临时缓冲区在消息结束或取消时释放，长字段保留到终端完全重置（RIS）或销毁。大量不同的长链接会增加内存占用。如果无法扩展缓冲区，消息结束时会关闭之前的链接，后续文字不会沿用旧地址。
 
 按 Ctrl+Shift+O 可冻结当前画面并显示黄色链接标签。按标签上的字符选择目标，Backspace 可撤回一个字符，Esc 退出。期间终端继续接收输出，退出后显示最新画面。可在 `[key-bindings]` 中修改 `show-urls-launch`，或另行绑定 `show-urls-copy`（复制目标）和 `show-urls-persistent`（确认后保留标签，可连续选择）。
 
 在 `[url]` 下设置 `regex = '(https?://[[:alnum:]./-]+)'` 可替换普通文本的默认识别规则。标签和 Ctrl+Shift 点击都采用第一个捕获组。OSC 8 指定的真实地址优先。复制模式允许选择非网页文本，打开操作仍只接受 HTTP(S) 地址。正则语法见[用正则表达式选择屏幕文字](#用正则表达式选择屏幕文字)。
 
-默认始终为 OSC 8 链接画单下划线。以下配置改为只在链接模式中显示彩色点线。标签可使用 2 至 36 个不重复的英文字母和数字，忽略大小写。例如 `label-letters = "123abc"`。数字也可用开启 Num Lock 的小键盘输入。修改后，下次进入链接模式时生效。
+当前源码支持 `[url] launch`。例如在该节添加 `launch = '"C:\Program Files\Mozilla Firefox\firefox.exe" -new-tab ${url}'`，请按实际安装路径修改。省略时使用系统默认浏览器。占位符必须是独立参数，不能放在程序名中或写成 `--url=${url}`。Termole 直接启动程序，不经过 Shell。每次打开都会显示待执行命令供确认。请使用可信的浏览器程序，避免将地址交给命令解释器。
+
+默认只在链接模式中为 OSC 8 链接和自动识别的网址画点线。若要恢复旧版始终为 OSC 8 链接画单下划线的外观，在 `[url]` 中设置 `osc8-underline = "always"` 和 `style = "single"`。以下示例保留默认的显示时机和样式，自定义标签和颜色。
+
+标签可使用 2 至 36 个不重复的字符，ASCII 字母忽略大小写。数字也可用开启 Num Lock 的小键盘输入。修改后，下次进入链接模式时生效。
+
+当前源码还支持标点和当前键盘布局能直接输入的基本多文种平面（BMP）字符。例如能直接键入 ä 和 é 时，可用 `label-letters = "äé.,ab"`。非 ASCII 字母区分大小写。请避开需要输入法组字或死键组合的字符，不支持空白、组合标记和表情图符。
 
 ```toml
 [url]
@@ -135,7 +151,7 @@ alternate-scroll-mode = true
 
 程序通过 DEC 47、1047 或 1049 从主屏幕进入备用屏幕时，备用屏幕从空白开始。已经在备用屏幕时重复进入会保留当前内容。返回主屏幕后，备用屏幕的 Sixel 图像和命令输出记录会被释放，主屏幕的内容仍然保留。
 
-窗口初始网格为 80 列、24 行。按 Ctrl 加等号或减号键可放大或缩小字体，Ctrl+0 恢复默认字号，也可按住 Ctrl 滚动滚轮。默认调整字号时窗口大小保持不变，行列数随之更新。
+窗口初始网格为 80 列、24 行。按 Ctrl 加等号或减号键可放大或缩小字体，Ctrl+0 恢复默认字号，也可按住 Ctrl 滚动滚轮。默认调整字号时，浮动窗口会随字号一起缩放，行列数保持不变。
 
 `[main]` 的 `font-size-adjustment` 控制每次缩放的步长，默认是 0.5 磅。可填正数（磅）、`"4px"`（4 个物理像素）或 `"7.5%"`（放大时乘以 1.075，缩小时除以 1.075）。步长适用于键盘和鼠标绑定。只修改步长并重载时，当前字号保持不变，新步长从下一次缩放开始生效。Ctrl+0 清除所有累计缩放量，恢复配置中的字号。
 
@@ -144,7 +160,7 @@ alternate-scroll-mode = true
 - `resize-by-cells` 默认开启。拖动边框时，客户区按整行整列和配置的内边距取整。设为 `false` 可按像素调整。
 - `resize-delay-ms` 默认为 100。连续拖动边框时先裁切原网格，停顿指定毫秒数后重排文字并通知子进程。松开边框立即提交最终尺寸。设为 0 可关闭延迟。
 - `workers` 限制位图字形缩放和 10 位色深回退路径中 CPU 像素转换的并行度，包含窗口线程。默认按逻辑处理器数和图像大小自动选择。设为 0 或 1 时串行处理。小图直接在窗口线程处理。该选项不改变 Direct2D 的 GPU 绘制方式。
-- `resize-keep-grid` 默认为 `false`。设为 `true` 后，缩放字体或热重载改变单元格大小时，窗口会随之调整以保留原有行列数。
+- `resize-keep-grid` 默认为 `true`。缩放字体或热重载改变单元格大小时，浮动窗口会随之调整以保留原有行列数。要保持窗口大小不变，请设为 `false`。
 
 终端程序可发送 `CSI ? 2048 h` 开启尺寸报告，发送 `CSI ? 2048 l` 关闭。开启时以及网格行列数或单元格像素尺寸变化后，程序会从终端输入通道收到 `CSI 48 ; 行数 ; 列数 ; 高度 ; 宽度 t`。高度和宽度以像素计，不含窗口边框和内边距。拖动过程中按已提交的网格尺寸报告。在 Windows 控制台中读取这些字节时需启用虚拟终端输入。
 
@@ -185,7 +201,7 @@ Termole 还会回答下列到达 VT 核心的查询。ConPTY 可能自行回答�
 
 程序可发送 `CSI ! p`（DECSTR）软复位。Termole 返回主屏幕，恢复键盘、鼠标、输入法和滚动区域等交互状态，清除临时标题和 Sixel 图片，并保留主屏幕文字、回滚历史及调色板。复位会结束当前 OSC 8 链接，已有文字上的链接仍可使用。
 
-程序可用 DECRQSS（`DCS $ q 查询项 ST`）读取滚动区域 `r`、文字属性 `m` 和光标样式 `空格 q`。XTGETTCAP（`DCS + q 能力名 ST`）支持用分号分隔多个十六进制编码的能力名，按顺序返回结果。能力值来自 libghostty，未知项返回 `DCS 0 + r 能力名 ST`。`TN` 取自会话启动时的 `TERM`，未设置或超过 128 字节时不提供该值。
+程序可用 DECRQSS（`DCS $ q 查询项 ST`）读取滚动区域 `r`、文字属性 `m` 和光标样式 `空格 q`。XTGETTCAP（`DCS + q 能力名 ST`）支持用分号分隔多个十六进制编码的能力名，按顺序返回结果。当前源码在 libghostty 应答基础上补充 foot 1.28.0 的能力值，参数化字符串返回实际控制字节。`XF` 和 `bw` 为布尔项，`pairs` 为 65536，`query-os-name` 为 Windows，`name` 与已配置的 `TN` 一致。未知项返回 `DCS 0 + r 能力名 ST`。`TN` 取自会话启动时的 `TERM`，未设置或超过 128 字节时不提供该值。
 
 方向键会跟随应用程序光标模式切换。方向键、功能键和编辑键由 libghostty-vt 编码。程序启用焦点报告（DEC 模式 1004）或恢复到启用状态时，窗口立即报告当前焦点，之后在获得或失去焦点时继续通知程序。有焦点时发送 `CSI I`，无焦点时发送 `CSI O`。
 
@@ -211,7 +227,7 @@ Applet 等待用户确认打开链接、运行外部命令、粘贴多行文本�
 
 滚轮默认每格滚动三行。高精度滚轮按 `scrollback.multiplier` 累积到一行就滚动，默认每 40 个 Windows 滚轮单位滚动一行。备用屏幕上的方向键滚动也遵循此规则。应用接管鼠标后，每 120 个单位发送一次滚轮报告。切换修饰键或滚动目标时清除该轴的余量。
 
-Shift+Page Up 和 Shift+Page Down 按页浏览历史。输入文字会回到底部。Shell 输出 OSC 133 提示符标记时，可用 Ctrl+Shift+Z 和 Ctrl+Shift+X 跳到上一个或下一个提示符。
+在主屏幕上，Shift+Page Up 和 Shift+Page Down 按页浏览历史。进入备用屏幕后，普通输入状态下的翻页、半页、逐行和跳到历史首尾的回滚快捷键会交给当前程序处理。搜索框、链接模式和鼠标滚轮仍按各自的规则处理。输入文字会回到底部。Shell 输出 OSC 133 提示符标记时，在主屏幕可用 Ctrl+Shift+Z 和 Ctrl+Shift+X 跳到上一个或下一个提示符。备用屏幕的普通输入状态会将这两个快捷键及其重绑按键交给当前程序。
 
 `[scrollback]` 下的 `lines` 指定新会话的历史容量，默认 1000 个物理行，活动屏幕另计。设为 0 可关闭历史，仍能读取活动屏幕。libghostty-vt 按整页回收历史，实际保留行数会随列宽和内容变化。也可以在启动脚本里使用 `termole.set("scrollback.lines", 5000)`。热重载不会裁剪已有会话的历史或改变其容量。
 
@@ -273,7 +289,11 @@ Shift+Page Up 和 Shift+Page Down 按页浏览历史。输入文字会回到底�
 
 ### 加载和重载 TOML 配置
 
-Zig 版通过 `-c FILE`、`--config FILE` 或 `--config=FILE` 显式指定文件。将以下内容保存为 UTF-8 编码的 `termole.toml`。
+当前源码在未指定配置时查找 `%APPDATA%\Termole\termole.toml`。在 PowerShell 中可用 `$env:APPDATA\Termole\termole.toml` 定位它。默认文件不存在时使用内置设置，文件有误时会报错。用 `termole -C` 检查配置。托管窗口使用 Server 的 APPDATA，`-E` 仅影响子进程环境。不会搜索当前目录，也不会自动执行旁边的 `init.js`。
+
+使用 `-c FILE`、`--config FILE` 或 `--config=FILE` 可直接指定入口文件，跳过默认查找。v0.2.1 需要显式指定配置。窗口启动时已加载的文件在重载时若被删除，重载失败并保留生效中的配置。首次创建默认文件后请新开窗口。
+
+将以下内容保存为 UTF-8 编码的 `termole.toml`。
 
 ~~~toml
 [main]
@@ -399,7 +419,7 @@ PROJECT_LABEL = "项目 A"
 EDITOR = "notepad.exe"
 ~~~
 
-独立模式以 Termole 进程环境为基础，托管模式以 Server 进程环境为基础。每次启动子进程时单独合并该窗口的设置。其他窗口和宿主自身的环境不变。配置重载不会修改已运行的 Shell 或 Applet。
+独立模式以 Termole 进程环境为基础，托管模式默认以 Server 进程环境为基础，使用 `-E` 时改用客户端环境。每次启动子进程时单独合并该窗口的设置。其他窗口和宿主自身的环境不变。配置重载不会修改已运行的 Shell 或 Applet。
 
 脚本可以调用 `termole.set("environment.PROJECT_LABEL", "项目 B")` 覆盖设置。同一回调中随后调用的 `termole.run` 和 `termole.openApplet` 会使用新值。管道动作、铃声命令和正则启动命令也使用当前窗口的环境设置。
 
@@ -495,6 +515,8 @@ font = "Consolas:pixelsize=20"
 
 Termole 默认启用字符簇模式（DEC 2027）。遇到组合重音或连接符表情时，按顺序查找能覆盖整个字符簇中可见码位的字体，连接符和变体选择符由 DirectWrite 排版。候选字体均不匹配时使用系统回退。应用可以用 `CSI ? 2027 l` 关闭字符簇模式。若程序已把字符转换成问号，请检查程序的输出编码。
 
+当前源码支持为单个字体指定 OpenType 特性。例如 `font = "Calibri:fontfeatures=onum, Consolas:fontfeatures=ss01:fontfeatures=cv01=1"`。每项使用 4 个 ASCII 字母或数字作为标签，省略参数时取 1，设为 0 可关闭。每个字体最多 16 个不同标签，重复标签采用最后一次设置。实际效果取决于所选字体，终端仍按字符网格排版。字体列表只有末项带选项时，沿用整组共享选项的规则。
+
 常规字体和回退字体均可设置字重和倾斜，例如 `font = "Consolas:weight=medium:size=12, Courier New:weight=regular:slant=oblique"`。`weight` 支持 `thin`、`extralight`、`light`、`semilight`、`regular`、`medium`、`semibold`、`bold`、`extrabold`、`black` 和 `extrablack`。`slant` 支持 `roman`、`oblique` 和 `italic`。DirectWrite 会匹配可用字形，字体没有对应字重时，相邻设置可能显示相同。
 
 字体参数 `antialias` 默认为 `true`。例如 `font = "Consolas:antialias=false, Segoe UI Emoji:antialias=true"` 可关闭 Consolas 的文字抗锯齿，同时保留回退字体的平滑边缘。自动生成的变体继承各自字体的设置。关闭抗锯齿后，该字体不经过灰度蒙版的伽马校正。
@@ -513,7 +535,7 @@ font-italic = "Courier New:size=13:slant=italic"
 font-bold-italic = "Courier New:size=13:weight=bold:slant=italic"
 ~~~
 
-显式指定样式字体时，省略字号会继承常规字号，省略字重或倾斜选项会使用正常字形。指定的样式字体均未安装时恢复默认变体。所有样式共用常规字体的网格与基线。只重载样式字体不会改变行列数。修改常规字体时默认保持窗口外框不变，终端行列数和鼠标命中区域按新的字体度量更新。开启 `resize-keep-grid` 后，浮动窗口会调整外框以保留行列数。
+显式指定样式字体时，省略字号会继承常规字号，省略字重或倾斜选项会使用正常字形。指定的样式字体均未安装时恢复默认变体。所有样式共用常规字体的网格与基线。只重载样式字体不会改变行列数。修改常规字体时，浮动窗口默认调整外框以保留行列数。设置 `resize-keep-grid=false` 后，窗口外框保持不变，终端行列数和鼠标命中区域按新的字体度量更新。
 
 默认按网格绘制线框、块元素、盲文和部分传统计算机符号。若希望沿用字体字形，可在 `[main]` 设置 `box-drawings-uses-font-glyphs = true`。在 `[tweak]` 中，`box-drawing-base-thickness` 控制细线粗细，随网格尺寸与 DPI 缩放，最细为一个像素。将 `box-drawing-solid-shades` 设为 `false` 可让 `░▒▓` 使用点阵。组合字符仍由字体绘制。
 
@@ -615,7 +637,7 @@ color-theme-toggle = "F8"
 
 终端程序可用 `CSI ? 996 n` 查询当前主题。深色主题返回 `CSI ? 997 ; 1 n`，浅色主题返回 `CSI ? 997 ; 2 n`。报告依据所选主题，与实际背景亮度无关。`CSI ? 2031 h` 订阅后续主题变化，开启时不主动报告。快捷键切换或成功重载使主题改变时会收到通知。`CSI ? 2031 l` 或终端硬复位可取消订阅。
 
-`[cursor]` 支持 `block`、`beam`、`underline` 和 `hollow`，默认使用不闪烁的实心方块。终端程序可以通过 DECSCUSR 改变光标。闪烁间隔以毫秒计，默认 500。光标闪烁时，收到程序输出会让光标在下一帧重新显示并重新计时，不影响文字闪烁。窗口失焦时停止闪烁，`unfocused-style` 可选 `unchanged`（默认）、`hollow` 或 `none`。粗细用数字指定点数，或用带 `px` 后缀的字符串指定像素。
+`[cursor]` 支持 `block`、`beam`、`underline` 和 `hollow`，默认使用不闪烁的实心方块。终端程序可以通过 DECSCUSR 改变光标。闪烁间隔以毫秒计，默认 500。光标闪烁时，收到程序输出会让光标在下一帧重新显示并重新计时，不影响文字闪烁。窗口失焦时停止闪烁。当前源码的 `unfocused-style` 默认为 `hollow`（空心方块）。想保留原形可显式设为 `unchanged`，设为 `none` 则隐藏光标。粗细用数字指定点数，或用带 `px` 后缀的字符串指定像素。 下划线光标默认采用主字体的下划线粗细，可用 `[cursor] underline-thickness` 单独指定。光标从文字下划线位置向下偏移一个光标厚度，超出时贴紧单元格底边。`[main] underline-offset` 同时影响两者的位置，文字下划线粗细不影响光标。
 
 `CSI 0 SP q` 恢复配置的光标形状和闪烁设置。配置为 `hollow` 时，程序请求方块光标仍显示空心轮廓，也可以切换为竖线或下划线。DEC 私有模式 12 单独控制闪烁，开启该模式或选择闪烁样式都会让光标闪烁。`CSI ? 12 $ p` 只查询该模式，DECRQSS 查询光标样式时只反映样式本身的闪烁设置。
 
@@ -677,7 +699,7 @@ pipe-selected = [
 方括号内是 Windows 命令行。只使用可信程序。接收程序优先使用 Shell 通过 OSC 7 报告的可访问本机目录，否则使用会话启动目录。Termole 在后台将 UTF-8 文本写入接收程序的标准输入，随后关闭写端。接收程序的标准输出和错误输出均丢弃。窗口关闭时取消未完成的写入，不强行终止已启动的编辑器。窗口仍打开时，Termole 将启动失败、写入失败或非零退出码报告到调用方的标准错误流。
 
 - `pipe-visible` 发送当前可见文本。
-- `pipe-scrollback` 发送完整缓冲区，包括回滚历史和活动屏幕。在备用屏幕中不启动接收程序。
+- `pipe-scrollback` 发送完整缓冲区，包括回滚历史和活动屏幕。在备用屏幕中不启动接收程序，普通输入状态下将绑定的快捷键交给当前程序。
 - `pipe-selected` 发送当前选区。没有选区时不启动接收程序。
 - `pipe-command-output` 发送当前屏幕最近完成的命令输出。主屏幕和备用屏幕各自保存输出，切回主屏幕后可继续捕获先前未结束的命令。Shell 需要用 OSC 133 的 C 标记输出开始，用 D 标记命令结束。省略 D 时，下一个主提示符（A）也可结束输出。右侧提示符和续行提示符不会截断输出，重复的 D 标记不会清除已保存的内容。Termole 在提示符重绘前保存文本，因此支持多行提示符和末尾没有换行的输出。D 标记位于下一行行首时，管道和 `termole.text("command-output")` 都会保留末尾的硬换行（LF），包括连续空行。自动折行不会产生额外的 LF。没有可用输出时不启动接收程序。
 
@@ -697,7 +719,15 @@ regex-launch = '[ticket] F9'
 
 表名中的冒号需要用引号保护。匹配逐逻辑行进行，跨越自动折行，遇到显式换行结束。只使用第一个捕获组，组号 1 为空时跳过该次匹配。例如 `ticket:APP-42` 得到 `APP-42`。
 
-匹配使用 QuickJS 的 Unicode 正则引擎，无需开启脚本。支持 POSIX 命名字符类，例如 `[[:alpha:]]` 包括中文，`[[:digit:]]` 匹配 ASCII 数字。普通分支在同一起点优先选择最长匹配，例如 `(a|abc)` 会选中完整的 `abc`。含行尾锚点 `$`、单词边界 `\b`、`\B` 或 `(?` 扩展语法的表达式沿用引擎的分支顺序。字符类按固定规则处理，不随系统区域设置变化。
+URL 和命名正则使用 QuickJS 的 Unicode 正则引擎，无需开启脚本。普通分支在同一起点优先选择最长匹配，例如 `(a|abc)` 会选中完整的 `abc`。行尾锚点 `$` 只匹配真实输入末尾，例如 `(a|abc$|ab)` 在 `abc` 中选择 `abc`，在 `abcd` 中选择 `ab`。
+
+每次从完整匹配结束后的剩余文本重新搜索。`^` 可匹配这段文本的开头。例如 `^:([a-c]+)` 在 `:a:bc` 中依次捕获 `a` 和 `bc`。普通表达式的 `.` 可以匹配逻辑行内的 Unicode 分隔符，搜索不会跨越硬换行。含单词边界 `\b`、`\B` 或 `(?` 扩展语法的表达式保留 QuickJS 的上下文、点号行为和分支顺序。
+
+字符组使用固定的 Unicode 规则，不随系统区域设置变化。`[[:alpha:]]` 包括中文，`[[:digit:]]` 匹配 ASCII 数字。排序元素和等价类只接受单个 Unicode 码点，例如 `[[.a.]-[.c.]]` 等同于 `[a-c]`，`[[=a=]]` 只匹配 `a`。不支持区域特有的多字符排序或等价关系。命名字符类与等价类不能作为范围端点。
+
+普通表达式先确定同一起点的最长完整匹配，再取第一组。例如 `(a*)(ab)?` 在 `aaab!` 中匹配 `aaab`，第一组是 `aa`。完整匹配等长时，第一组不一定最长。`(a|aa)(a?)` 匹配 `aa` 时第一组为 `a`，交换分支为 `(aa|a)(a?)` 后第一组为 `aa`。支持 GNU ERE 省略下限的写法，`{,2}` 等同于 `{0,2}`。普通表达式中的 `a+?` 表示可选的贪婪重复，`(a+?)(a*)` 匹配 `aa` 时第一组为 `aa`。需要 QuickJS 的惰性匹配时可用 `((?:a+?))`。
+
+字符组外单独出现的 `]` 和没有配对左花括号的 `}` 按普通字符匹配。支持用反斜杠转义冒号、井号、连字符等 ASCII 标点。例如 TOML 中的 `regex = '(id\:[[:digit:]]{2}])'` 能捕获 `id:42]`。
 
 只复制时可以省略 `launch`。启动命令中 `${match}` 必须单独占一个参数，程序名必须固定。匹配内容来自终端输出，请勿把它作为脚本或 Shell 命令执行。脚本可用 `termole.set("regex:ticket.regex", "ticket:([0-9]+)")` 修改规则。
 
@@ -1081,7 +1111,7 @@ $server = Start-Process $exe -ArgumentList '--server' -WindowStyle Hidden -PassT
 $server.Id
 ~~~
 
-`-s` 是 `--server` 的简写。自动化调用可启动 `termole -s -p 1`，从标准输出读取一行十进制 PID。Server 建好监听管道后才写出这一行。`-p 2` 写入标准错误。目标是管道时，写完即关闭该输出端，调用方无需等待 Server 退出。
+`-s` 是 `--server` 的简写。自动化调用可启动 `termole -s -p 1`，从标准输出读取一行十进制 PID。Server 建好监听管道后才写出这一行。`-p 2` 写入标准错误。标准流重定向到管道或普通文件时，写完即关闭该输出端，调用方无需等待 Server 退出。重定向生成的文件由调用方管理。
 
 也可用 `--server --print-pid=termole.pid` 独占新建 PID 文件。文件已存在时启动失败，原文件保持不变。Windows 在 Server 退出或被终止后自动删除该文件。读取时需允许共享写入和删除，例如使用 .NET 的 `[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete`。纯数字文件名请加路径前缀，如 `./123`。
 
@@ -1092,7 +1122,14 @@ $server.Id
 "hello" | .\zig-out\bin\termole.exe --client 1234 applet --stderr -- powershell.exe -NoProfile -NonInteractive -Command '[Console]::Write([Console]::ReadLine()); exit 37'
 ~~~
 
-`--client PID` 放在其他选项之前。相对配置路径和初始工作目录以客户端目录为基准，子进程继承 Server 的环境变量。关闭客户端会结束对应任务。所有窗口关闭后 Server 仍在运行，可回到启动它的 PowerShell 中执行 `Stop-Process -Id $server.Id`。
+`--client PID` 放在其他选项之前。相对配置路径和初始工作目录以客户端目录为基准。默认使用 Server 环境，客户端等待任务结束，关闭客户端会结束对应任务。所有窗口关闭后 Server 仍在运行，可回到启动它的 PowerShell 中执行 `Stop-Process -Id $server.Id`。
+
+当前源码新增两个客户端选项。请使用同一构建的客户端和 Server。
+
+- `-E`（`--client-environment`）让本次窗口的子进程以调用方环境为基础，保留终端默认处理和配置、脚本的显式覆盖。环境快照最多 1,048,576 个 UTF-16 码元，可能包含敏感变量。仅对可信的本机 Server 使用。
+- `-N`（`--no-wait`）在普通终端启动成功后返回 0，窗口继续运行，启动失败仍报错。此时无法取得子进程最终退出码。Applet 不接受此选项。
+
+例如 `termole --client $server.Id -E -N -- cmd.exe` 使用当前 PowerShell 的环境打开命令提示符，并在启动后把控制权交还给 PowerShell。
 
 使用 `termole reload PID` 重载 Server 时，`PID` 为 Server 的进程号。Termole 跳过没有配置来源的窗口，逐窗读取配置、执行入口脚本并校验设置。提交前会为变更的字体和布局创建渲染资源，测量字符网格，并检查新脚本环境能否接管正在运行的 Applet。已准备好的窗口暂停执行旧脚本回调，终端输入输出继续。取消重载后恢复处理排队的回调，提交成功后丢弃旧回调。任一窗口准备失败，所有窗口继续使用原配置和脚本，共享数据也会保留。脚本已经产生的文件写入等外部副作用无法撤销。
 
@@ -1200,4 +1237,4 @@ $env:PATH = "$env:MINGW_PREFIX/bin;$env:PATH"
 
 新版默认独立运行，也可由 Server 托管多个单终端窗口。Terminal 和 Applet 共享 libghostty-vt 与 Windows 原生渲染。常用设置通过 TOML 调整，深度定制可启用 QuickJS，使用 JavaScript 控制窗口、会话和交互行为。
 
-[设计与验收标准](https://github.com/Coh1e/termole/blob/v0.2.1/SPEC.md) · [开发与验证规则](https://github.com/Coh1e/termole/blob/v0.2.1/AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+[设计与验收标准](https://github.com/Coh1e/termole/blob/v0.2.2/docs/design/README.md) · [开发与验证规则](https://github.com/Coh1e/termole/blob/v0.2.2/AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

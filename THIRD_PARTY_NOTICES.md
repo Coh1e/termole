@@ -4,6 +4,36 @@ The Zig build uses [tomlc17 R261116](https://github.com/cktan/tomlc17/tree/bfc5b
 by CK Tan under the MIT license. The build installs the upstream license
 at `licenses/tomlc17.txt`.
 
+## foot 1.28.0 terminfo entries
+
+Termole adapts terminal capability strings and names from foot 1.28.0
+(foot.info and scripts/generate-builtin-terminfo.py) for XTGETTCAP.
+The optional terminfo build uses third_party/foot/foot.info from the same
+release with the upstream @default_terminfo@ placeholder set to foot.
+Upstream: <https://codeberg.org/dnkl/foot/src/tag/1.28.0/foot.info>
+
+MIT License
+
+Copyright (c) 2019 Daniel Eklöf
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## Product implementation
 
 Termole uses the libghostty-vt static library for terminal emulation. The
@@ -98,7 +128,10 @@ including Unicode data notices where applicable.
   It adjusts JS_GetTypedArrayBuffer to return the current byte length
   for length-tracking views over resizable ArrayBuffers.
   It also builds the archive's libregexp.c with separate symbol
-  names and Zig memory and timeout hooks for terminal hints.
+  names and Zig memory and timeout hooks for terminal hints. In this
+  private copy, GNU ERE backreferences require participating groups and
+  retain nested captures across repetitions. The script engine uses
+  the original libregexp.c.
   The legacy SDK uses `TERMOLE_WITH_QUICKJS=ON`. The original
   archive and license are in `third_party/quickjs/2026-06-04/`.
 

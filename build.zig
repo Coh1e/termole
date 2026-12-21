@@ -6,6 +6,14 @@ pub fn build(b: *std.Build) void {
     // A portable build must not depend on the build machine's CPU extensions.
     const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .os_version_min = .{ .windows = .win10_rs5 }, .abi = .gnu, .cpu_model = .baseline });
     const optimize = b.standardOptimizeOption(.{});
+    // Optional ncurses data for clients. The single EXE never needs tic.
+    const tic = b.option([]const u8, "tic", "Path to the ncurses terminfo compiler") orelse "tic";
+    const compile_info = b.addSystemCommand(&.{ tic, "-x", "-o" });
+    const database = compile_info.addOutputDirectoryArg2("terminfo", .{});
+    compile_info.addArgs(&.{ "-e", "foot,foot-direct" });
+    compile_info.addFileArg(b.path("third_party/foot/foot.info"));
+    const install_info = b.addInstallDirectory(.{ .source_dir = database, .install_dir = .prefix, .install_subdir = "share/terminfo" });
+    b.step("terminfo", "Compile and install foot and foot-direct under the build prefix").dependOn(&install_info.step);
     const root = b.dependency("ghostty", .{}).path("");
     b.installFile("LICENSE", "LICENSE");
     b.installFile("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md");
@@ -89,9 +97,16 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     app.root_module.addImport("quickjs", bindings.createModule());
+    const prepare_js = b.addRunArtifact(b.addExecutable(.{
+        .name = "prepare-quickjs",
+        .root_module = b.createModule(.{ .root_source_file = b.path("scripts/prepare-quickjs.zig"), .target = b.graph.host, .optimize = .Debug }),
+    }));
+    prepare_js.addFileArg(engine.path(b, "quickjs.c"));
+    const prepared_js = prepare_js.addOutputFileArg("quickjs.c");
+    prepare_js.addFileArg(engine.path(b, "libregexp.c"));
     // Independent allocator and timeout hooks for non-scripted terminal windows.
     app.root_module.addCSourceFile(.{
-        .file = engine.path(b, "libregexp.c"),
+        .file = prepare_js.addOutputFileArg("termole-regexp.c"),
         .flags = &.{
             "-std=gnu11",                                       "-Doffsetof=__builtin_offsetof",                              "-D_GNU_SOURCE",
             "-Dlre_parse_escape=termole_re_parse_escape",       "-Dlre_compile=termole_re_compile",                           "-Dlre_exec=termole_re_exec",
@@ -100,14 +115,9 @@ pub fn build(b: *std.Build) void {
             "-Dlre_realloc=termole_re_realloc",
         },
     });
-    const prepare_js = b.addRunArtifact(b.addExecutable(.{
-        .name = "prepare-quickjs",
-        .root_module = b.createModule(.{ .root_source_file = b.path("scripts/prepare-quickjs.zig"), .target = b.graph.host, .optimize = .Debug }),
-    }));
-    prepare_js.addFileArg(engine.path(b, "quickjs.c"));
     const js_flags: []const []const u8 = &.{ "-std=gnu11", "-Doffsetof=__builtin_offsetof", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" };
     app.root_module.addIncludePath(engine);
-    app.root_module.addCSourceFile(.{ .file = prepare_js.addOutputFileArg("quickjs.c"), .flags = js_flags });
+    app.root_module.addCSourceFile(.{ .file = prepared_js, .flags = js_flags });
     app.root_module.addCSourceFiles(.{
         .root = engine,
         .files = &.{ "dtoa.c", "cutils.c", "libregexp.c", "libunicode.c" },
@@ -118,11 +128,19 @@ pub fn build(b: *std.Build) void {
     app.root_module.addCSourceFile(.{ .file = toml.path(b, "src/tomlc17.c"), .flags = &.{"-std=c17"} });
     b.getInstallStep().dependOn(&b.addInstallFile(toml.path(b, "LICENSE"), "licenses/tomlc17.txt").step);
     const sdk = b.addTranslateC(.{
-        .root_source_file = b.addWriteFiles().add("sdk.h", "#include <windows.h>\n#include <winhttp.h>\n#include <shellscalingapi.h>\n#include <propsys.h>\n#include <dwmapi.h>\n#include <dwrite.h>\n#include <d2d1.h>\n#include <d3d11.h>\n#include <dxgi1_2.h>\n"),
+        .root_source_file = b.addWriteFiles().add("sdk.h", "#include <windows.h>\n#include <winhttp.h>\n#include <shellscalingapi.h>\n#include <propsys.h>\n#include <wtsapi32.h>\n#include <dwmapi.h>\n#include <dwrite.h>\n#include <d2d1.h>\n#include <d3d11.h>\n#include <dxgi1_2.h>\n"),
         .target = target,
         .optimize = optimize,
     });
     const windows = sdk.createModule();
+    const desktop_state = b.createModule(.{
+        .root_source_file = b.path("tests/desktop_state.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    desktop_state.addImport("sdk", windows);
+    desktop_state.linkSystemLibrary("wtsapi32", .{});
+    app.root_module.addImport("desktop_state", desktop_state);
     session.addImport("sdk", windows);
     app.root_module.addImport("sdk", windows);
     const hosted = b.addExecutable(.{
@@ -130,9 +148,18 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{ .root_source_file = b.path("tests/hosted.zig"), .target = target, .optimize = optimize }),
     });
     hosted.root_module.addImport("sdk", windows);
+    hosted.root_module.addImport("desktop_state", desktop_state);
     hosted.root_module.addImport("metadata", metadata_module);
     hosted.root_module.linkSystemLibrary("user32", .{});
     hosted.root_module.linkSystemLibrary("gdi32", .{});
+    hosted.root_module.linkSystemLibrary("dwmapi", .{});
+    hosted.root_module.linkSystemLibrary("advapi32", .{});
+    const desktop = b.addRunArtifact(hosted);
+    desktop.has_side_effects = true;
+    desktop.addArg("--desktop");
+    desktop.addArtifactArg(app);
+    desktop.removeEnvironmentVariable("APPDATA");
+    b.step("test-desktop", "Move the real pointer to resize a test window and sample DWM composition").dependOn(&desktop.step);
     const modes = b.addRunArtifact(hosted);
     modes.has_side_effects = true;
     modes.addArg("--check-modes");
@@ -166,6 +193,7 @@ pub fn build(b: *std.Build) void {
     // Keep helper icon files inside the test workspace, including when the
     // launcher supplies a package-private Windows temporary directory.
     const test_tmp = b.root.joinString(b.allocator, ".zig-cache") catch @panic("OOM");
+    desktop.setEnvironmentVariable("TMP", test_tmp);
     const module_files = b.addWriteFiles();
     _ = module_files.add("project/init.js", "throw Error('unexpected project script');");
     _ = module_files.add("init.js", "if (globalThis.loaded) throw Error('duplicate import'); globalThis.loaded = true;");
@@ -324,10 +352,14 @@ pub fn build(b: *std.Build) void {
         ),
     };
     const hosted_io = b.addRunArtifact(hosted);
-    hosted_io.addArg("--no-capture");
     for ([_]*std.Build.Step.Run{ hosted_check, hosted_io }) |step| {
         // Window focus and delivery of ConPTY output vary between runs.
         step.has_side_effects = true;
+        if (step == hosted_io) {
+            step.addArg("--isolated");
+            step.addArtifactArg(hosted);
+            step.addArg("--no-capture");
+        } else step.addArg("--pixels-only");
         step.addArtifactArg(app);
         for (hosted_files) |file| step.addFileArg(file);
         step.expectExitCode(0);
@@ -336,6 +368,7 @@ pub fn build(b: *std.Build) void {
     }
     b.step("test-hosted", "Run Server, Applet and Pipe integration checks without pixel capture").dependOn(&hosted_io.step);
     test_step.dependOn(&hosted_check.step);
+    test_step.dependOn(&hosted_io.step);
     for ([_][]const u8{ "winhttp", "ws2_32", "user32", "imm32", "ole32", "advapi32", "shell32", "d2d1", "dwrite", "d3d11", "dxguid", "shcore", "dwmapi", "gdi32" }) |lib| app.root_module.linkSystemLibrary(lib, .{});
     b.installArtifact(app);
     app.subsystem = .windows;
@@ -349,6 +382,10 @@ pub fn build(b: *std.Build) void {
     const window_test_exe = b.addTest(.{ .root_module = app.root_module });
     const window_tests = b.addRunArtifact(window_test_exe);
     window_tests.has_side_effects = true;
+    // Keep the full desktop probes out of each other's focus and modal loops.
+    // The standalone test-hosted and test-input targets stay independent.
+    hosted_check.step.dependOn(&window_tests.step);
+    window_tests.step.dependOn(&modes.step);
     // Resolve the console probe relative to a test-only working directory.
     // The configuration tests also exercise relative src and tests paths.
     const fixtures = b.addWriteFiles();
@@ -358,7 +395,7 @@ pub fn build(b: *std.Build) void {
     _ = fixtures.add("src/.fixture", "");
     _ = fixtures.add("tests/.fixture", "");
     window_tests.setCwd(fixtures.getDirectory());
-    const input_tests = b.addRunArtifact(b.addTest(.{ .root_module = app.root_module, .filters = &.{ "bindings.test.", "modified printable keys", "high resolution wheel", "system cursor resources", "multi-button mouse capture", "URL labels filter", "login shell defaults", "automatic log color", "native frame colors", "resize snaps only", "clipboard application commands", "OSC 52 ", "script and selection copy", "search editing", "IME follows", "Unicode entry edits" } }));
+    const input_tests = b.addRunArtifact(b.addTest(.{ .root_module = app.root_module, .filters = &.{ "bindings.test.", "modified printable keys", "high resolution wheel", "system cursor resources", "multi-button mouse capture", "URL labels", "regex.test.", "login shell defaults", "automatic log color", "native frame colors", "resize snaps only", "clipboard application commands", "OSC 52 ", "script and selection copy", "search editing", "prompt navigation keys", "font zoom keys", "bell actions", "IME follows", "Unicode entry edits" } }));
     const script_tests = b.addRunArtifact(b.addTest(.{ .root_module = app.root_module, .filters = &.{"script.test."} }));
     script_tests.setCwd(fixtures.getDirectory());
     b.step("test-script", "Verify QuickJS modules, callbacks and host integration").dependOn(&script_tests.step);
@@ -369,12 +406,23 @@ pub fn build(b: *std.Build) void {
     input_tests.has_side_effects = true;
     // A window station is process-wide. Run this probe before any other
     // test in its process can create a window or install a hook.
-    const delayed = b.addRunArtifact(b.addTest(.{ .root_module = app.root_module, .filters = &.{"isolated delayed clipboard"} }));
-    delayed.setEnvironmentVariable("TERMOLE_ISOLATED_CLIPBOARD_TEST", "1");
+    const clipboard = b.createModule(.{ .root_source_file = b.path("tests/clipboard.zig"), .target = target, .optimize = optimize });
+    clipboard.addImport("app", app.root_module);
+    const delayed = b.addRunArtifact(b.addTest(.{ .name = "clipboard-test", .root_module = clipboard, .filters = &.{"isolated delayed clipboard"} }));
     delayed.has_side_effects = true;
     b.step("test-clipboard", "Verify delayed rendering on a private window station").dependOn(&delayed.step);
     b.step("test-input", "Verify URL labels, wheel accumulation and keyboard input through ConPTY").dependOn(&input_tests.step);
     test_step.dependOn(&window_tests.step);
+    // This posts a real Windows banner. Keep it out of the default suite.
+    const banner = b.addRunArtifact(app);
+    banner.has_side_effects = true;
+    banner.addArg("-c");
+    banner.addFileArg(b.addWriteFiles().add("banner.toml", "[desktop-notifications]\ninhibit-when-focused=false\n"));
+    banner.addArg("--");
+    banner.addArtifactArg(hosted);
+    banner.addArg("--tray-probe");
+    banner.expectExitCode(0);
+    b.step("test-notification", "Show a silent tray banner and verify OSC 99 status and close replies").dependOn(&banner.step);
     const cli = b.addRunArtifact(app);
     cli.addArgs(&.{ "applet", "--stderr", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());[Console]::Error.Write('diag');exit 37" });
     const payload = "\x00\xff\r\n\x80";
@@ -383,10 +431,13 @@ pub fn build(b: *std.Build) void {
     cli.expectStdOutEqual(payload);
     cli.expectStdErrEqual("diag");
     test_step.dependOn(&cli.step);
-    const scripted = b.addRunArtifact(app);
-    // Exercise live process and reader scheduling on every invocation.
+    const scripted = b.addRunArtifact(hosted);
+    // A real interactive cmd must not receive keys from the active desktop.
     scripted.has_side_effects = true;
-    scripted.addArg("--script");
+    scripted.addArg("--isolated");
+    scripted.addArtifactArg(hosted);
+    scripted.addArg("--stream-driver");
+    scripted.addArtifactArg(app);
     scripted.addFileArg(b.addWriteFiles().add("stream.js",
         \\Object.defineProperty(Object.prototype, "type", {set() { throw Error("unexpected event setter"); }});
         \\termole.on("ready", () => {
@@ -410,7 +461,8 @@ pub fn build(b: *std.Build) void {
         \\});
         \\termole.on("reload", event => {
         \\  if (!(event.cols > 0 && event.rows > 0)) throw Error("missing reload dimensions");
-        \\  const timeout = setTimeout(() => termole.closeSession(termole.sessions().find(s => s.current).id), 15000);
+        \\  // Sending the exit command does not confirm that the shell processed it.
+        \\  setTimeout(() => termole.closeSession(termole.sessions().find(s => s.current).id), 15000);
         \\  const ids = termole.applets();
         \\  if (ids.length === 1) {
         \\    const id = ids[0];
@@ -426,7 +478,6 @@ pub fn build(b: *std.Build) void {
         \\      if (received !== 262144 || writes !== 1 || result.code !== 37 || diag !== "diag")
         \\        throw Error("second reload lost completion");
         \\      termole.send(Uint8Array.from("exit 43\r", c => c.charCodeAt(0)).buffer);
-        \\      clearTimeout(timeout);
         \\    });
         \\    return;
         \\  }
@@ -469,10 +520,9 @@ pub fn build(b: *std.Build) void {
         \\  });
         \\});
     ));
-    scripted.addArgs(&.{ "--", "cmd.exe", "/d", "/q" });
-    scripted.expectExitCode(43);
-    scripted.expectStdOutEqual("");
     scripted.expectStdErrEqual("");
+    scripted.expectStdOutEqual("");
+    scripted.expectExitCode(0);
     test_step.dependOn(&scripted.step);
     b.step("test-applet-reload", "Verify concurrent Applet streams, EOF and write completion across two reloads").dependOn(&scripted.step);
     const cwd = b.addRunArtifact(app);
@@ -574,16 +624,21 @@ pub fn build(b: *std.Build) void {
     dimensions.expectStdOutEqual("");
     dimensions.expectStdErrEqual("");
     test_step.dependOn(&dimensions.step);
-    for ([_]bool{ false, true }) |quiet| {
+    for ([_]*std.Build.Step.Run{ cli, scripted, cwd, dimensions }) |probe|
+        window_tests.step.dependOn(&probe.step);
+    const FontCase = enum { warn, quiet, monospace };
+    for ([_]FontCase{ .warn, .quiet, .monospace }) |font_case| {
         const proportional = b.addRunArtifact(app);
-        proportional.addArgs(&.{ "-f", "TermoleMissingFont, Arial, Consolas:size=13" });
-        if (quiet) proportional.addArgs(&.{ "-o", "tweak.font-monospace-warn=false" });
+        proportional.addArgs(&.{ "-f", if (font_case == .monospace) "Consolas:size=13" else "TermoleMissingFont, Arial, Consolas:size=13" });
+        if (font_case == .quiet) proportional.addArgs(&.{ "-o", "tweak.font-monospace-warn=false" });
         proportional.addArgs(&.{ "applet", "--", "cmd.exe", "/d", "/q", "/c", "echo font" });
         proportional.setStdIn(.{ .bytes = "" });
         proportional.expectExitCode(0);
         proportional.expectStdOutEqual("font\r\n");
-        proportional.expectStdErrEqual(if (quiet) "" else "termole: Arial: primary font appears proportional (disable with tweak.font-monospace-warn=false)\n");
+        proportional.expectStdErrEqual(if (font_case == .warn) "termole: Arial: primary font appears proportional (disable with tweak.font-monospace-warn=false)\n" else "");
         proportional.removeEnvironmentVariable("APPDATA");
+        proportional.has_side_effects = true;
+        window_tests.step.dependOn(&proportional.step);
         test_step.dependOn(&proportional.step);
     }
     const absent = b.addRunArtifact(app);

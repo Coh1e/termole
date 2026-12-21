@@ -72,4 +72,25 @@ pub fn main(init: std.process.Init) !void {
     );
     const checked = try checkModuleNames(a, views);
     try cwd.writeFile(init.io, .{ .sub_path = output, .data = try std.mem.concat(a, u8, &.{ checked, "\n", runner }) });
+
+    // Only the terminal matcher uses GNU ERE backreferences. The JS runtime
+    // still builds the unmodified libregexp.c from the pinned archive.
+    const regex_input = args.next() orelse return error.MissingSource;
+    const regex_output = args.next() orelse return error.MissingOutput;
+    const regex = try cwd.readFileAlloc(init.io, regex_input, a, .limited(1024 * 1024));
+    const participating = try replaceOnce(a, regex, "if (cptr1_start && cptr1_end) {",
+        \\if ((!cptr1_start || !cptr1_end) && termole_re_ere_refs(s->opaque))
+        \\                        goto no_match;
+        \\                    if (cptr1_start && cptr1_end) {
+    );
+    // A nested capture that did not participate in a later iteration
+    // retains its previous value. Normal VM backtracking still restores it.
+    const retained = try replaceOnce(a, participating, "assert(val2 < s->capture_count);",
+        \\assert(val2 < s->capture_count);
+        \\                if (termole_re_ere_refs(s->opaque))
+        \\                    break;
+    );
+    try cwd.writeFile(init.io, .{ .sub_path = regex_output, .data = try std.mem.concat(a, u8, &.{
+        "extern int termole_re_ere_refs(void *);\n", retained,
+    }) });
 }

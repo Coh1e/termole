@@ -1056,9 +1056,13 @@ pub const Terminal = struct {
     }
 
     pub fn setTerminfoName(self: Terminal, name: []const u8) !void {
+        if (name.len > 128) return error.InvalidTerminfoName;
         const value = c.GhosttyString{ .ptr = name.ptr, .len = name.len };
         if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_TERMINFO_NAME, &value) != c.GHOSTTY_SUCCESS)
             return error.InvalidTerminfoName;
+        const caps = &self.output.capabilities;
+        caps.name_len = name.len;
+        @memcpy(caps.name[0..name.len], name);
     }
 
     pub fn setCursorColor(self: Terminal, color: ?grid.Rgb) !void {
@@ -1208,7 +1212,7 @@ pub const Terminal = struct {
                         self.graphics[self.index] = std.math.lossyCast(u16, self.number);
                         return true;
                     },
-                    '$' => if (!self.greater and (screenAlias(self.number) or self.number == 1042 or std.mem.indexOfScalar(u32, &mode_codes, self.number) != null)) {
+                    '$' => if (!self.greater and (screenAlias(self.number) or self.number == 1001 or self.number == 1042 or self.number == 2027 or std.mem.indexOfScalar(u32, &mode_codes, self.number) != null)) {
                         self.phase = .query;
                     },
                     'h', 'l', 's', 'r' => {
@@ -2323,6 +2327,18 @@ pub const Terminal = struct {
                 self.feed("\x18");
             } else self.feed(bytes[start .. i + 1]);
             start = i + 1;
+            if (op == 'p' and mode.number == 1001) {
+                self.output.alerts.enqueue("\x1b[?1001;4$y");
+                continue;
+            }
+            if (op == 'p' and mode.number == 2027) {
+                // foot only advertises grapheme shaping for double-width.
+                // Other policies still honor DECSET and saved shaping state.
+                if (self.output.width_state.method == .@"double-width") {
+                    self.reportPrivateMode(2027, self.privateMode(2027) catch continue);
+                } else self.output.alerts.enqueue("\x1b[?2027;4$y");
+                continue;
+            }
             if (op == 'p' and screenAlias(mode.number)) {
                 self.reportPrivateMode(mode.number, self.isAlternate() catch continue);
                 continue;
@@ -3138,7 +3154,8 @@ pub const Terminal = struct {
 
         // Borrowed until the next read.
         pub fn read(self: *LinkIds, term: Terminal, cell: Cell) !?[]const u8 {
-            return self.readRef(term, try term.boundary(cell, true));
+            const id = try self.readRef(term, try term.boundary(cell, true)) orelse return null;
+            return term.output.osc_colors.long.values.get(id) orelse id;
         }
 
         fn readRef(self: *LinkIds, term: Terminal, pos: c.GhosttyGridRef) !?[]const u8 {
@@ -3181,6 +3198,11 @@ pub const Terminal = struct {
             errdefer a.free(uri);
             if (c.ghostty_grid_ref_hyperlink_uri(&ref, uri.ptr, uri.len, &len) != c.GHOSTTY_SUCCESS or len != uri.len or
                 !std.unicode.utf8ValidateSlice(uri) or std.mem.indexOfScalar(u8, uri, 0) != null) return error.InvalidLink;
+            if (self.output.osc_colors.long.values.get(uri)) |full| {
+                const result = try a.dupe(u8, full);
+                a.free(uri);
+                return result;
+            }
             return uri;
         }
         if (status != c.GHOSTTY_SUCCESS) return error.InvalidCell;
@@ -4390,7 +4412,44 @@ pub const Terminal = struct {
         }
     };
 
+    // Grid cells and rectangle replays retain opaque, per-terminal names.
+    // Never recycle a name while scrollback or the alternate screen may refer to it.
+    const LongLinks = struct {
+        const Map = std.StringHashMapUnmanaged([]const u8);
+        names: Map = .empty,
+        values: Map = .empty,
+        extern "bcrypt" fn BCryptGenRandom(?*anyopaque, [*]u8, u32, u32) callconv(.winapi) i32;
+
+        fn deinit(self: *LongLinks) void {
+            var entries = self.values.iterator();
+            while (entries.next()) |entry| {
+                const name = entry.key_ptr.*;
+                Output.alloc.free(name.ptr[0 .. name.len + entry.value_ptr.*.len]);
+            }
+            self.values.deinit(Output.alloc);
+            self.names.deinit(Output.alloc);
+        }
+
+        fn intern(self: *LongLinks, value: []const u8) ![]const u8 {
+            if (value.len <= 1020) return value;
+            if (self.names.get(value)) |name| return name;
+            var nonce: [16]u8 = undefined;
+            if (BCryptGenRandom(null, &nonce, nonce.len, 2) != 0) return error.RandomFailed;
+            const token = "termole-" ++ std.fmt.hex(@as(u128, @bitCast(nonce)));
+            if (self.values.contains(token)) return error.NameCollision;
+            try self.names.ensureUnusedCapacity(Output.alloc, 1);
+            try self.values.ensureUnusedCapacity(Output.alloc, 1);
+            const pair = try std.mem.concat(Output.alloc, u8, &.{ token, value });
+            const name = pair[0..token.len];
+            const saved = pair[token.len..];
+            self.names.putAssumeCapacity(saved, name);
+            self.values.putAssumeCapacity(name, saved);
+            return name;
+        }
+    };
+
     const OscColors = struct {
+        long: LongLinks = .{},
         overflow: bool = false,
         link: [4096]u8 = undefined,
         link_len: usize = 0,
@@ -4400,6 +4459,7 @@ pub const Terminal = struct {
         overrides: [2]?grid.Rgb = .{ null, null },
         collecting: bool = false,
         packet: [4096]u8 = undefined,
+        extended: std.ArrayList(u8) = .empty,
         used: usize = 0,
 
         fn current(self: *const OscColors, index: usize) grid.Rgb {
@@ -4494,6 +4554,34 @@ pub const Terminal = struct {
             if (cols > base) Padding.compose(term, payload, @min(width, cols - base));
         }
 
+        // Keep the inline prefix for dispatch. Only OSC 8 needs a larger
+        // buffer. Like foot's osc_ensure_size, double until the chunk fits.
+        fn extendLink(self: *OscColors, a: std.mem.Allocator, tail: []const u8) !void {
+            const prefix = if (self.extended.items.len == 0) self.packet.len else self.extended.items.len;
+            const required = try std.math.add(usize, prefix, tail.len);
+            const capacity = try std.math.ceilPowerOfTwo(usize, required);
+            try self.extended.ensureTotalCapacityPrecise(a, capacity);
+            if (self.extended.items.len == 0) self.extended.appendSliceAssumeCapacity(&self.packet);
+            self.extended.appendSliceAssumeCapacity(tail);
+        }
+
+        fn compactLink(self: *OscColors) !void {
+            if (self.overflow) return error.OutOfMemory;
+            const packet = if (self.extended.items.len != 0) self.extended.items else self.packet[0..self.used];
+            const payload = packet[2..];
+            const split = std.mem.indexOfScalar(u8, payload, ';') orelse return error.InvalidLink;
+            const target = payload[split + 1 ..];
+            if (target.len == 0 or !safeOscText(payload)) return error.InvalidLink;
+            var params = std.mem.splitScalar(u8, payload[0..split], ':');
+            var id: []const u8 = "";
+            while (params.next()) |field| {
+                if (std.mem.startsWith(u8, field, "id=")) id = field[3..];
+            }
+            const uri = try self.long.intern(target);
+            const key = try self.long.intern(id);
+            self.link_len = (try std.fmt.bufPrint(&self.link, "8;{s}{s};{s}", .{ if (key.len == 0) "" else "id=", key, uri })).len;
+        }
+
         fn consume(self: *OscColors, chunk: []const u8, end: ?c.GhosttyTerminalStringEnd, term: Terminal) void {
             // OSC 555 ignores its payload. Keep only the dispatch prefix,
             // even for long split packets or unrelated OSC 52 data.
@@ -4506,8 +4594,15 @@ pub const Terminal = struct {
             const take = @min(bytes.len, self.packet.len - self.used);
             @memcpy(self.packet[self.used..][0..take], bytes[0..take]);
             self.used += take;
-            self.overflow = self.overflow or take != bytes.len;
+            if (!self.overflow and take != bytes.len) {
+                if (std.mem.startsWith(u8, &self.packet, "8;")) {
+                    self.extendLink(Output.alloc, bytes[take..]) catch {
+                        self.overflow = true;
+                    };
+                } else self.overflow = true;
+            }
             const stop = end orelse return;
+            defer self.extended.clearAndFree(Output.alloc);
             self.collecting = false;
             const suffix: []const u8 = switch (stop) {
                 c.GHOSTTY_TERMINAL_STRING_END_BEL => "\x07",
@@ -4518,11 +4613,14 @@ pub const Terminal = struct {
             // Unrelated commands such as OSC 88 may share its first byte.
             // libghostty-vt 1.0.1 accepts 2046 bytes of parameters + URI.
             // A longer command is ignored, leaving the previous link active.
-            // Close it explicitly and preserve the ESC of a split ST.
+            // Replace only after completion. Preserve ESC for a split ST.
             if (self.used > 2046 + "8;;".len and std.mem.startsWith(u8, &self.packet, "8;")) {
-                self.link_len = 0;
-                const close = "\x1b]8;;\x07";
-                const command: []const u8 = if (stop == c.GHOSTTY_TERMINAL_STRING_END_ST_ESC) close ++ "\x1b" else close;
+                self.compactLink() catch {
+                    self.link_len = 0;
+                };
+                const body = if (self.link_len == 0) "8;;" else self.link[0..self.link_len];
+                var buf: [4100]u8 = undefined;
+                const command = std.fmt.bufPrint(&buf, "\x1b]{s}\x07{s}", .{ body, if (stop == c.GHOSTTY_TERMINAL_STRING_END_ST_ESC) "\x1b" else "" }) catch unreachable;
                 c.ghostty_terminal_vt_write(term.handle, command.ptr, command.len);
                 return;
             }
@@ -4589,6 +4687,76 @@ pub const Terminal = struct {
     const Capabilities = struct {
         buffer: [8192]u8 = undefined,
         used: usize = 0,
+        name: [128]u8 = undefined,
+        name_len: usize = 0,
+
+        // Additional foot 1.28.0 terminfo entries for features supported here.
+        fn local(self: *const Capabilities, encoded: []const u8) ?[]const u8 {
+            var decoded: [16]u8 = undefined;
+            const key = std.fmt.hexToBytes(&decoded, encoded) catch return null;
+            if (std.mem.eql(u8, key, "name") and self.name_len != 0) return self.name[0..self.name_len];
+            const table = std.StaticStringMap([]const u8).initComptime(.{
+                .{ "XF", "" }, // focus events
+                .{ "bw", "" }, // reverse wrap
+                .{ "pairs", "65536" },
+                .{ "query-os-name", "Windows" },
+                .{ "setab", "\x1b[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48:5:%p1%d%;m" },
+                .{ "setaf", "\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38:5:%p1%d%;m" },
+                .{ "Ms", "\x1b]52;%p1%s;%p2%s\x1b\\" },
+                .{ "Se", "\x1b[ q" },
+                .{ "Setulc", "\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m" },
+                .{ "Smulx", "\x1b[4:%p1%dm" },
+                .{ "Ss", "\x1b[%p1%d q" },
+                .{ "Sync", "\x1b[?2026%?%p1%{1}%-%tl%eh%;" },
+                .{ "XM", "\x1b[?1006;1000%?%p1%{1}%=%th%el%;" },
+                .{ "acsc", "``aaffggiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz{{||}}~~" },
+                .{ "cr", "\r" },
+                .{ "csr", "\x1b[%i%p1%d;%p2%dr" },
+                .{ "cub", "\x1b[%p1%dD" },
+                .{ "cud", "\x1b[%p1%dB" },
+                .{ "cuf", "\x1b[%p1%dC" },
+                .{ "cup", "\x1b[%i%p1%d;%p2%dH" },
+                .{ "cuu", "\x1b[%p1%dA" },
+                .{ "dch", "\x1b[%p1%dP" },
+                .{ "dl", "\x1b[%p1%dM" },
+                .{ "dsl", "\x1b]2;\x1b\\" },
+                .{ "ech", "\x1b[%p1%dX" },
+                .{ "flash", "\x1b]555\x1b\\" },
+                .{ "fsl", "\x1b\\" },
+                .{ "hpa", "\x1b[%i%p1%dG" },
+                .{ "ich", "\x1b[%p1%d@" },
+                .{ "il", "\x1b[%p1%dL" },
+                .{ "ind", "\n" },
+                .{ "indn", "\x1b[%p1%dS" },
+                .{ "initc", "\x1b]4;%p1%d;rgb:%p2%{255}%*%{1000}%/%2.2X/%p3%{255}%*%{1000}%/%2.2X/%p4%{255}%*%{1000}%/%2.2X\x1b\\" },
+                .{ "oc", "\x1b]104\x1b\\" },
+                .{ "rep", "%p1%c\x1b[%p2%{1}%-%db" },
+                .{ "rin", "\x1b[%p1%dT" },
+                .{ "rmcup", "\x1b[?1049l\x1b[23;0;0t" },
+                .{ "rs1", "\x1bc" },
+                .{ "rv", "\x1b\\[>1;[0-9][0-9][0-9][0-9][0-9][0-9];0c" },
+                .{ "setrgbb", "\x1b[48:2::%p1%d:%p2%d:%p3%dm" },
+                .{ "setrgbf", "\x1b[38:2::%p1%d:%p2%d:%p3%dm" },
+                .{ "sgr", "%?%p9%t\x1b(0%e\x1b(B%;\x1b[0%?%p6%t;1%;%?%p5%t;2%;%?%p2%t;4%;%?%p1%p3%|%t;7%;%?%p4%t;5%;%?%p7%t;8%;m" },
+                .{ "smcup", "\x1b[?1049h\x1b[22;0;0t" },
+                .{ "u6", "\x1b[%i%d;%dR" },
+                .{ "u8", "\x1b[?%[;0123456789]c" },
+                .{ "vpa", "\x1b[%i%p1%dd" },
+                .{ "xm", "\x1b[<%i%p3%d;%p1%d;%p2%d;%?%p4%tM%em%;" },
+                .{ "xr", "\x1bP>\\|Termole\\([0-9]+\\.[0-9]+\\.[0-9]+\\)\x1b\\\\" },
+                .{ "Cr", "\x1b]112\x1b\\" },
+                .{ "Cs", "\x1b]12;%p1%s\x1b\\" },
+                .{ "Rect", "\x1b[%p1%d;%p2%d;%p3%d;%p4%d;%p5%d$x" },
+                .{ "TS", "\x1b]2;" },
+                .{ "is2", "\x1b[!p\x1b[4l\x1b>" },
+                .{ "nel", "\x1bE" },
+                .{ "rmm", "\x1b[?1036h\x1b[?1034l" },
+                .{ "rs2", "\x1b[!p\x1b[4l\x1b>" },
+                .{ "setal", "\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m" },
+                .{ "smm", "\x1b[?1036l\x1b[?1034h" },
+            });
+            return table.get(key);
+        }
 
         fn record(self: *Capabilities, bytes: []const u8) void {
             if (bytes.len > self.buffer.len - self.used) return;
@@ -4607,21 +4775,26 @@ pub const Terminal = struct {
             var names = std.mem.splitScalar(u8, request, ';');
             while (names.next()) |name| {
                 if (!hex(name)) continue;
+                var suffix: ?[]const u8 = null;
                 if (std.mem.startsWith(u8, remaining, "\x1bP1+r")) {
                     const end = std.mem.indexOf(u8, remaining, "\x1b\\") orelse return;
                     var pair = std.mem.splitScalar(u8, remaining[5..end], '=');
                     if (std.ascii.eqlIgnoreCase(pair.first(), name) and hex(pair.rest())) {
-                        if (end + 2 > alerts.buffer.len - alerts.used) return;
-                        alerts.enqueue(remaining[0..5]);
-                        alerts.enqueue(name);
-                        alerts.enqueue(remaining[5 + name.len .. end + 2]);
+                        suffix = remaining[5 + name.len .. end];
                         remaining = remaining[end + 2 ..];
-                        continue;
                     }
                 }
-                if (name.len + 7 > alerts.buffer.len - alerts.used) return;
-                alerts.enqueue("\x1bP0+r");
+                // Consume any matching library reply before overriding it so
+                // subsequent names (including duplicates) stay synchronized.
+                var encoded: [257]u8 = undefined;
+                if (self.local(name)) |raw| {
+                    suffix = if (raw.len == 0) "" else std.fmt.bufPrint(&encoded, "={X}", .{raw}) catch return;
+                }
+                const value = suffix orelse "";
+                if (name.len + 7 + value.len > alerts.buffer.len - alerts.used) return;
+                alerts.enqueue(if (suffix != null) "\x1bP1+r" else "\x1bP0+r");
                 alerts.enqueue(name);
+                alerts.enqueue(value);
                 alerts.enqueue("\x1b\\");
             }
         }
@@ -5155,6 +5328,8 @@ pub const Terminal = struct {
         }
 
         fn clear(self: *Output) void {
+            self.osc_colors.long.deinit();
+            self.osc_colors.extended.deinit(alloc);
             if (self.compositions) |table| table.release();
             for (self.titles[0..self.title_depth]) |saved| alloc.free(saved);
             self.color_stack.slots.deinit(alloc);
@@ -5381,34 +5556,131 @@ pub const Terminal = struct {
     }
 };
 
-test "oversized OSC 8 cannot leave a previous destination active" {
+test "long OSC 8 preserves groups across wrapping and rectangle edits without sharing terminals" {
+    var term = try Terminal.init(8, 4);
+    defer term.deinit();
+    var other = try Terminal.init(8, 4);
+    defer other.deinit();
+    const pad: [3000]u8 = @splat('q');
+    const uri = "https://example.org/" ++ pad;
+    const command = "\x1b]8;id=" ++ pad ++ ";" ++ uri ++ "\x07";
+    term.write(command ++ "123456789" ++ command ++ "X\x1b[2;1;2;2;1$rY");
+    try std.testing.expectEqual(@as(usize, 2), term.output.osc_colors.long.names.count());
+    var ids = Terminal.LinkIds{};
+    defer ids.deinit();
+    const a = std.testing.allocator;
+    for ([_]Terminal.Cell{ .{ .x = 7, .y = 0 }, .{ .x = 0, .y = 1 }, .{ .x = 1, .y = 1 }, .{ .x = 2, .y = 1 } }) |cell| {
+        const hit = try term.linkAt(a, cell) orelse return error.MissingLink;
+        defer a.free(hit);
+        try std.testing.expectEqualStrings(uri, hit);
+        try std.testing.expectEqualStrings(&pad, try ids.read(term, cell) orelse return error.MissingId);
+    }
+    const name = term.output.osc_colors.long.names.get(uri).?;
+    other.write("\x1b]8;;");
+    other.write(name);
+    other.write("\x07A");
+    const literal = try other.explicitLinkAt(a, .{ .x = 0, .y = 0 }) orelse return error.MissingLink;
+    defer a.free(literal);
+    try std.testing.expectEqualStrings(name, literal);
+    try std.testing.expect(!Terminal.isWebLink(literal));
+    term.write("\x1b]8;;https://other/" ++ pad);
+    term.output.osc_colors.overflow = true;
+    term.write("\x07Z");
+    try std.testing.expect(try term.explicitLinkAt(a, .{ .x = 3, .y = 1 }) == null);
+}
+
+test "OSC 8 growth failure preserves the buffered prefix and allows retry" {
+    var osc = Terminal.OscColors{};
+    const a = std.testing.allocator;
+    defer osc.extended.deinit(a);
+    @memset(&osc.packet, 'x');
+    try osc.extendLink(a, "a");
+    try std.testing.expectEqual(8192, osc.extended.capacity);
+    const tail: [4096]u8 = @splat('y');
+    var failed = std.testing.FailingAllocator.init(a, .{ .fail_index = 0, .resize_fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, osc.extendLink(failed.allocator(), &tail));
+    try std.testing.expectEqual(4097, osc.extended.items.len);
+    try osc.extendLink(a, &tail);
+    try std.testing.expectEqual(16384, osc.extended.capacity);
+    try std.testing.expectEqual('a', osc.extended.items[4096]);
+    try std.testing.expectEqualStrings(&tail, osc.extended.items[4097..]);
+}
+
+test "OSC 8 accepts over 2048 unique fields totaling over 8 MiB and clears on RIS" {
+    var term = try Terminal.init(40, 3);
+    defer term.deinit();
+    const path: [4096]u8 = @splat('x');
+    var buf: [64]u8 = undefined;
+    for (0..2049) |i| {
+        term.write(try std.fmt.bufPrint(&buf, "\x1b]8;;https://example.org/{d}/", .{i}));
+        term.write(&path);
+        term.write("\x07");
+    }
+    term.write("A");
+    try std.testing.expectEqual(2049, term.output.osc_colors.long.names.count());
+    const a = std.testing.allocator;
+    const hit = try term.explicitLinkAt(a, .{ .x = 0, .y = 0 }) orelse return error.MissingLink;
+    defer a.free(hit);
+    try std.testing.expectEqualStrings("https://example.org/2048/" ++ path, hit);
+    term.write("\x1bc");
+    try std.testing.expectEqual(0, term.output.osc_colors.long.names.count());
+}
+
+test "OSC 8 grows beyond the inline and former 16 KiB limits and frees cancelled packets" {
     const a = std.testing.allocator;
     var term = try Terminal.init(40, 3);
     defer term.deinit();
-    const data: [5000]u8 = @splat('x');
+    const data: [65537]u8 = @splat('x');
     for ([_][]const u8{ "", "id=abc" }) |params| {
         const max = 2046 - params.len;
-        for ([_]usize{ max, max + 1, data.len }) |n| {
+        for ([_]usize{ max, max + 1, 4093 - params.len, 5000, 16385, data.len }) |n| {
             for ([_][]const u8{ "\x07", "\x1b\\", "\x18" }) |end| {
                 term.write("\x1b[H\x1b]8;;https://old\x07A\x1b]8;");
                 term.write(params);
                 term.write(";");
-                term.write(data[0..n]);
+                var offset: usize = 0;
+                while (offset < n) {
+                    const next = @min(offset + 997, n);
+                    term.write(data[offset..next]);
+                    offset = next;
+                }
                 for (end) |b| term.write(&.{b});
+                try std.testing.expectEqual(0, term.output.osc_colors.extended.capacity);
                 term.write("B\x1b]8;;https://new\x07C\x1b]8;;\x07");
                 const hit = try term.explicitLinkAt(a, .{ .x = 1, .y = 0 });
                 defer if (hit) |uri| a.free(uri);
                 if (end[0] == 0x18) {
                     try std.testing.expectEqualStrings("https://old", hit orelse return error.MissingLink);
-                } else if (n == max) {
+                } else {
                     try std.testing.expectEqualStrings(data[0..n], hit orelse return error.MissingLink);
-                } else try std.testing.expect(hit == null);
+                }
                 const after = try term.explicitLinkAt(a, .{ .x = 2, .y = 0 }) orelse return error.MissingLink;
                 defer a.free(after);
                 try std.testing.expectEqualStrings("https://new", after);
             }
         }
     }
+}
+
+test "OSC 8 counts UTF-8 bytes across split writes and resumes within the same write" {
+    const a = std.testing.allocator;
+    var term = try Terminal.init(40, 3);
+    defer term.deinit();
+    const params = "id=分组";
+    const base = "https://example.org/";
+    const padding: [2046 - params.len - base.len - "界".len]u8 = @splat('x');
+    const uri = base ++ padding ++ "界";
+    term.write("\x1b]8;" ++ params ++ ";" ++ uri[0 .. uri.len - 1]);
+    term.write(uri[uri.len - 1 ..] ++ "\x1b\\A\x1b]8;" ++ params ++ ";" ++ uri ++ "y\x1b\\B\x1b]8;;https://next\x07C");
+    const first = try term.explicitLinkAt(a, .{ .x = 0, .y = 0 }) orelse return error.MissingLink;
+    defer a.free(first);
+    try std.testing.expectEqualStrings(uri, first);
+    const middle = try term.explicitLinkAt(a, .{ .x = 1, .y = 0 });
+    defer if (middle) |hit| a.free(hit);
+    try std.testing.expectEqualStrings(uri ++ "y", middle orelse return error.MissingLink);
+    const last = try term.explicitLinkAt(a, .{ .x = 2, .y = 0 }) orelse return error.MissingLink;
+    defer a.free(last);
+    try std.testing.expectEqualStrings("https://next", last);
 }
 
 test "OSC 8 ID in a VT selection" {
@@ -5531,6 +5803,25 @@ test "plain links join soft wraps only and trim unbalanced punctuation" {
     try std.testing.expect(try term.linkAt(a, .{ .x = 2, .y = 3 }) == null);
     for ([_][]const u8{ "file:///C:/test", "javascript:bad", "http://", "https:///path", "https://a\r\nb", "https://a\\b" }) |bad|
         try std.testing.expect(!Terminal.isWebLink(bad));
+}
+
+test "grid applies foot and foot-direct terminfo setaf and setab sequences" {
+    var term = try Terminal.init(12, 2);
+    defer term.deinit();
+    var view = try grid.Grid.init();
+    defer view.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const palette = try term.defaultPalette();
+    // ncurses tput, color index 123 and direct RGB 0x123456 (1193046).
+    term.write("\x1b[38:5:123m\x1b[48:2::18:52:86mA\x1b[38:2::18:52:86m\x1b[48:5:123mB");
+    try view.begin(term.handle);
+    const cells = try view.finish(arena.allocator());
+    const rgb = grid.Rgb{ .r = 18, .g = 52, .b = 86 };
+    try std.testing.expectEqual(palette[123], cells[0].fg);
+    try std.testing.expectEqual(rgb, cells[0].bg);
+    try std.testing.expectEqual(rgb, cells[1].fg);
+    try std.testing.expectEqual(palette[123], cells[1].bg);
 }
 
 test "grid preserves truecolor, inverse, wide cells and combining marks" {
@@ -6426,6 +6717,27 @@ test "XTSAVE 1048 saves the cursor in the DECSC slot alongside other modes" {
     try std.testing.expectEqual(Terminal.Cell{ .x = 10, .y = 3 }, try term.insertionCell());
 }
 
+test "DECRQM tracks additional X10, DECBKM and UTF-8 mouse modes" {
+    var term = try Terminal.init(40, 4);
+    defer term.deinit();
+    inline for (.{ "9", "67", "1005" }) |id| {
+        const mode = "\x1b[?" ++ id;
+        term.write(mode ++ "$p" ++ mode ++ "h" ++ mode ++ "$p" ++ mode ++ "l" ++ mode ++ "$p");
+        try std.testing.expectEqualStrings(mode ++ ";2$y" ++ mode ++ ";1$y" ++ mode ++ ";2$y", term.takeAlerts().replies());
+    }
+}
+
+test "highlight tracking stays permanently reset without disturbing normal mouse tracking" {
+    var term = try Terminal.init(40, 4);
+    defer term.deinit();
+    term.write("\x1b[?1000h");
+    for ([_][]const u8{ "", "\x1b[?1001h", "\x1b[?1001l", "\x1b[?1001s\x1b[?1001r" }) |change| {
+        term.write(change);
+        for ("\x1b[?1001$p\x1b[?1000$p") |byte| term.write(&.{byte});
+        try std.testing.expectEqualStrings("\x1b[?1001;4$y\x1b[?1000;1$y", term.takeAlerts().replies());
+    }
+}
+
 test "DECRQM keeps ANSI, private, unknown and host mode reports ordered across splits" {
     var term = try Terminal.init(40, 4);
     defer term.deinit();
@@ -6830,6 +7142,19 @@ test "summed width spans more than seven cells and wraps as a unit" {
     try std.testing.expectEqualStrings("123456" ++ family ++ "!👩‍💻", std.mem.trimEnd(u8, all, "\n"));
 }
 
+test "DECRQM 2027 reflects width policy without changing saved grapheme shaping" {
+    var term = try Terminal.init(40, 4);
+    defer term.deinit();
+    for ([_]Terminal.WidthMethod{ .max, .wcswidth }) |method| {
+        term.widthMethod(method);
+        for ("\x1b[?2027h\x1b[?2027s\x1b[?2027$p\x1b[?2027l\x1b[?2027$p") |byte| term.write(&.{byte});
+        try std.testing.expectEqualStrings("\x1b[?2027;4$y\x1b[?2027;4$y", term.takeAlerts().replies());
+        term.widthMethod(.@"double-width");
+        term.write("\x1b[?2027$p\x1b[?2027r\x1b[?2027$p");
+        try std.testing.expectEqualStrings("\x1b[?2027;2$y\x1b[?2027;1$y", term.takeAlerts().replies());
+    }
+}
+
 test "width methods use codepoint widths across split emoji and respect VT state" {
     for ([_]Terminal.WidthMethod{ .@"double-width", .max, .wcswidth }, [_]u16{ 2, 2, 4 }, [_]u16{ 2, 1, 1 }) |method, joined, heart| {
         var term = try Terminal.init(40, 4);
@@ -7104,9 +7429,27 @@ test "window title stack isolates nested programs and clears on RIS" {
     try std.testing.expect(try t.titleBytes() == null);
     t.write("\x1b]2;stale\x07\x1b[22t\x1bc\x1b[23t");
     try std.testing.expect(try t.titleBytes() == null);
-    for (0..128) |_| t.write("\x1b[22t");
-    t.write("\x1b]2;overflow\x07\x1b[22t\x1b[23t");
-    try std.testing.expect(try t.titleBytes() == null);
+}
+
+test "title stack preserves all 128 entries and ignores overflow and underflow" {
+    var t = try Terminal.init(20, 3);
+    defer t.deinit();
+    var buf: [3]u8 = undefined;
+    for (0..128) |i| {
+        t.write("\x1b]2;");
+        t.write(try std.fmt.bufPrint(&buf, "{d}", .{i}));
+        t.write("\x07\x1b[22;2t");
+    }
+    t.write("\x1b]2;overflow\x07\x1b[22;0t");
+    for (0..128) |i| {
+        t.write("\x1b[23;0t");
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{127 - i}), (try t.titleBytes()).?);
+    }
+    t.write("\x1b]2;keep\x07\x1b[22;1t\x1b[22;3t\x1b]2;current\x07");
+    _ = t.takeTitleChange();
+    t.write("\x1b[23;2t\x1b[23t");
+    try std.testing.expect(!t.takeTitleChange());
+    try std.testing.expectEqualStrings("current", (try t.titleBytes()).?);
 }
 
 test "split OSC titles are session local and remain owned across writes" {
@@ -8609,6 +8952,72 @@ test "viewport excludes history and selection uses viewport coordinates" {
         .start = .{ .x = 0, .y = 0 },
         .end = .{ .x = 8, .y = 0 },
     } }));
+}
+
+test "XTGETTCAP recognizes foot 1.28.0 capability names" {
+    var term = try Terminal.init(80, 24);
+    defer term.deinit();
+    try term.setTerminfoName("xterm");
+    // Union of foot.info names and the aliases in generate-builtin-terminfo.py.
+    const inventory =
+        "colors setab setaf RGB AX Su Tc XF XT am bce bw ccc hs mir msgr npc xenl cols it lines " ++
+        "pairs BD BE Cr Cs E3 Ms PE PS RV Rect Se Setulc Smulx Ss Sync TS XM XR acsc bel blink bold " ++
+        "cbt civis clear cnorm cr csr cub1 cub cud1 cud cuf1 cuf cup cuu1 cuu cvvis dch1 dch dim " ++
+        "dl1 dl dsl ech ed el1 el fd fe flash fsl home hpa ht hts ich il1 il ind indn initc invis " ++
+        "is2 kDC3 kDC4 kDC5 kDC6 kDC7 kDC kDN3 kDN4 kDN5 kDN6 kDN7 kDN kEND3 kEND4 kEND5 kEND6 kEND7 " ++
+        "kEND kHOM3 kHOM4 kHOM5 kHOM6 kHOM7 kHOM kIC3 kIC4 kIC5 kIC6 kIC7 kIC kLFT3 kLFT4 kLFT5 " ++
+        "kLFT6 kLFT7 kLFT kNXT3 kNXT4 kNXT5 kNXT6 kNXT7 kNXT kPRV3 kPRV4 kPRV5 kPRV6 kPRV7 kPRV " ++
+        "kRIT3 kRIT4 kRIT5 kRIT6 kRIT7 kRIT kUP3 kUP4 kUP5 kUP6 kUP7 kUP kbs kcbt kcub1 kcud1 kcuf1 " ++
+        "kcuu1 kdch1 kend kf10 kf11 kf12 kf13 kf14 kf15 kf16 kf17 kf18 kf19 kf1 kf20 kf21 kf22 kf23 " ++
+        "kf24 kf25 kf26 kf27 kf28 kf29 kf2 kf30 kf31 kf32 kf33 kf34 kf35 kf36 kf37 kf38 kf39 kf3 " ++
+        "kf40 kf41 kf42 kf43 kf44 kf45 kf46 kf47 kf48 kf49 kf4 kf50 kf51 kf52 kf53 kf54 kf55 kf56 " ++
+        "kf57 kf58 kf59 kf5 kf60 kf61 kf62 kf63 kf6 kf7 kf8 kf9 khome kich1 kind kmous knp kpp kri " ++
+        "kxIN kxOUT nel oc op rc rep rev ri rin ritm rmacs rmam rmcup rmir rmkx rmm rmso rmul rmxx " ++
+        "rs1 rs2 rv sc setal setrgbb setrgbf sgr0 sgr sitm smacs smam smcup smir smkx smm smso smul " ++
+        "smxx tbc tsl u6 u7 u8 u9 vpa xm xr TN name Co query-os-name ";
+    var names = std.mem.tokenizeScalar(u8, inventory, ' ');
+    var count: usize = 0;
+    while (names.next()) |name| {
+        var buf: [128]u8 = undefined;
+        term.write(try std.fmt.bufPrint(&buf, "\x1bP+q{x}\x1b\\", .{name}));
+        const response = term.takeAlerts();
+        const prefix = try std.fmt.bufPrint(&buf, "\x1bP1+r{x}", .{name});
+        try std.testing.expectStringStartsWith(response.replies(), prefix);
+        count += 1;
+    }
+    try std.testing.expectEqual(276, count);
+}
+
+test "XTGETTCAP capability classes" {
+    var term = try Terminal.init(20, 8);
+    defer term.deinit();
+    const request = "\x1bP+q5846;616d;6277;7061697273;ff;7061697273;636c656172;71756572792D6F732D6E616D65\x1b\\";
+    const expected = "\x1bP1+r5846\x1b\\\x1bP1+r616d\x1b\\\x1bP1+r6277\x1b\\" ++
+        "\x1bP1+r7061697273=3635353336\x1b\\\x1bP0+rff\x1b\\\x1bP1+r7061697273=3635353336\x1b\\" ++
+        "\x1bP1+r636c656172=1B5B481B5B324A\x1b\\\x1bP1+r71756572792D6F732D6E616D65=57696E646F7773\x1b\\";
+    for (0..request.len + 1) |split| {
+        term.write(request[0..split]);
+        term.write(request[split..]);
+        try std.testing.expectEqualStrings(expected, term.takeAlerts().replies());
+    }
+}
+
+test "XTGETTCAP returns raw controls, bounds names and preserves session isolation" {
+    var one = try Terminal.init(20, 8);
+    defer one.deinit();
+    var two = try Terminal.init(20, 8);
+    defer two.deinit();
+    const long: [129]u8 = @splat('x');
+    try one.setTerminfoName(long[0..128]);
+    try two.setTerminfoName("other");
+    try std.testing.expectError(error.InvalidTerminfoName, one.setTerminfoName(&long));
+    const query = "\x1bP+q6e616d65;637570;6372;696e64;4d73\x1b\\";
+    const tail = "\x1bP1+r637570=1B5B256925703125643B257032256448\x1b\\" ++
+        "\x1bP1+r6372=0D\x1b\\\x1bP1+r696e64=0A\x1b\\\x1bP1+r4d73=1B5D35323B25703125733B25703225731B5C\x1b\\";
+    one.write(query);
+    two.write(query);
+    try std.testing.expectEqualStrings("\x1bP1+r6e616d65=" ++ std.fmt.bytesToHex(long[0..128].*, .upper) ++ "\x1b\\" ++ tail, one.takeAlerts().replies());
+    try std.testing.expectEqualStrings("\x1bP1+r6e616d65=6F74686572\x1b\\" ++ tail, two.takeAlerts().replies());
 }
 
 test "XTGETTCAP returns the session name, colors, RGB support and unknown entries" {
