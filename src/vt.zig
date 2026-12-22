@@ -1829,6 +1829,10 @@ pub const Terminal = struct {
 
     pub const WidthMethod = enum { @"double-width", max, wcswidth };
 
+    pub fn promptWidth(cp: u21) u2 {
+        return c.unicode.codepointWidth(cp);
+    }
+
     pub fn widthMethod(self: Terminal, method: WidthMethod) void {
         const state = &self.output.width_state;
         if (state.method == method) return;

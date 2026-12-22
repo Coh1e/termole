@@ -1201,7 +1201,7 @@ fn enterSystemLoop(hwnd: c.HWND, menu: bool) !void {
 }
 
 // Start a second Pipe while the first has a full stdout pipe and an open
-// confirmation dialog. Its own client must stay usable across peer teardown.
+// confirmation overlay. Its own client must stay usable across peer teardown.
 fn checkSibling(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, server_id: u32, blocked: c.HWND, caller: *Child, client: c.HANDLE, task: c.HANDLE) !void {
     const prompt = try waitLinkPrompt(blocked);
     var sibling = try std.process.spawn(io, .{
@@ -1219,7 +1219,7 @@ fn checkSibling(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, 
     try postEofMarker(try windowByTitle(server_id, "pipe-input-gate"));
     const hwnd = try windowByTitle(server_id, "pipe-after-eof");
     _ = try windows(server_id, 2);
-    if (hwnd == blocked or c.IsWindowEnabled(hwnd) == 0 or c.IsWindowEnabled(blocked) != 0 or
+    if (hwnd == blocked or c.IsWindowEnabled(hwnd) == 0 or c.IsWindowEnabled(blocked) == 0 or
         try waitLinkPrompt(blocked) != prompt or
         c.WaitForSingleObject(task, 0) != c.WAIT_TIMEOUT) return error.ModalIsolationFailed;
 
@@ -1255,27 +1255,21 @@ fn openLinkPrompt(hwnd: c.HWND, label: u32) !c.HWND {
 fn blockedLinkPrompt(owner: u32, hwnd: c.HWND) !c.HWND {
     try checkKeyQueue(owner, hwnd, "blocked-modal-ready");
     // VK_S may translate to a different label on a non-US layout.
-    const popup = try openLinkPrompt(hwnd, '1');
-    var title: [128]u16 = undefined;
-    const n = c.GetWindowTextW(popup, &title, title.len);
-    if (n <= 0 or !std.mem.eql(u16, title[0..@intCast(n)], std.unicode.utf8ToUtf16LeStringLiteral("Termole — Open this URL?"))) return error.WrongPrompt;
-    return popup;
+    const owner_window = try openLinkPrompt(hwnd, '1');
+    if (promptKind(owner_window) != 1) return error.WrongPrompt;
+    return owner_window;
+}
+
+fn promptKind(hwnd: c.HWND) usize {
+    return @intFromPtr(c.GetPropW(hwnd, std.unicode.utf8ToUtf16LeStringLiteral("Termole.Confirmation")));
 }
 
 fn waitLinkPrompt(hwnd: c.HWND) !c.HWND {
-    const owner_thread = c.GetWindowThreadProcessId(hwnd, null);
     for (0..250) |_| {
         if (c.IsWindow(hwnd) == 0) return error.PromptOwnerClosed;
-        var popup = c.GetWindow(hwnd, c.GW_ENABLEDPOPUP);
-        if (popup == null or popup == hwnd) popup = c.GetLastActivePopup(hwnd);
-        if (popup != null and popup != hwnd and c.GetWindow(popup, c.GW_OWNER) == hwnd and
-            c.GetWindowThreadProcessId(popup, null) == owner_thread and c.IsWindowVisible(popup) != 0 and
-            c.IsWindowEnabled(popup) != 0 and c.IsWindowEnabled(hwnd) == 0) return popup;
+        if (promptKind(hwnd) != 0 and c.IsWindowVisible(hwnd) != 0 and c.IsWindowEnabled(hwnd) != 0) return hwnd;
         c.Sleep(20);
     }
-    std.debug.print("URL prompt timed out, owner enabled={} visible={} foreground={}\n", .{
-        c.IsWindowEnabled(hwnd) != 0, c.IsWindowVisible(hwnd) != 0, c.GetForegroundWindow() == hwnd,
-    });
     return error.MissingModalPrompt;
 }
 
@@ -1447,6 +1441,12 @@ fn checkUrlLaunch(io: std.Io, a: std.mem.Allocator, exe: []const u8, probe: []co
     try dir.writeFile(io, .{ .sub_path = config, .data = launch });
     var child = try std.process.spawn(io, .{ .argv = &.{ exe, "--hold", "-c", config, "-o", "key-bindings.show-urls-launch=F6", "-o", "key-bindings.show-urls-persistent=F7", "--", probe, "--url-source" }, .stderr = .pipe });
     defer child.kill(io);
+    errdefer {
+        var count: u32 = 0;
+        var bytes: [2048]u8 = undefined;
+        if (c.PeekNamedPipe(child.stderr.?.handle, &bytes, bytes.len, &count, null, null) != 0 and count != 0)
+            std.debug.print("URL probe stderr {s}\n", .{bytes[0..count]});
+    }
     const hwnd = try windowByTitle(c.GetProcessId(child.id.?), "url-launch-ready");
     const target_pid = try std.fmt.allocPrint(a, "{d}", .{c.GetProcessId(child.id.?)});
     // Pick an unshifted punctuation key on the active layout, not a US VK.
@@ -1487,22 +1487,35 @@ fn checkUrlLaunch(io: std.Io, a: std.mem.Allocator, exe: []const u8, probe: []co
             try reloadKey(hwnd, punctuation.vk);
             break :blk try waitLinkPrompt(hwnd);
         } else try openLinkPrompt(hwnd, 'S');
-        // Only approve our own probe command, never the default web handler.
-        var title: [128]u16 = undefined;
-        const len = c.GetWindowTextW(popup, &title, title.len);
-        const caption: []const u16 = if (i >= 5) std.unicode.utf8ToUtf16LeStringLiteral("Termole — Run this command?") else std.unicode.utf8ToUtf16LeStringLiteral("Termole — Open URL with this command?");
-        if (len <= 0 or !std.mem.eql(u16, title[0..@intCast(len)], caption)) return error.WrongPrompt;
+        // Only approve the probe command, never a default browser request.
+        if (promptKind(popup) != @as(usize, if (i >= 5) 3 else 2)) return error.WrongPrompt;
         const expected: []const u8 = switch (i) {
             0, 5 => "",
             6, 8 => "issue:AB 42",
             7 => "hash:dead",
             else => test_uri,
         };
-        if (c.PostMessageW(popup, c.WM_COMMAND, if (expected.len == 0) c.IDNO else c.IDYES, 0) == 0) return error.ModalKeyFailed;
+        if (i == 0) {
+            // Mouse reporting is on. Neither a click outside the options nor
+            // typed text should reach the program behind the preview.
+            const point = (24 << 16) | 24;
+            if (c.PostMessageW(hwnd, c.WM_LBUTTONDOWN, c.MK_LBUTTON, point) == 0 or
+                c.PostMessageW(hwnd, c.WM_LBUTTONUP, 0, point) == 0 or
+                c.PostMessageW(hwnd, c.WM_CHAR, 'Q', 1) == 0) return error.ModalKeyFailed;
+        }
+        if (expected.len != 0) try reloadKey(popup, if (i % 2 == 0) c.VK_TAB else c.VK_RIGHT);
+        try reloadKey(popup, if (i == 5) c.VK_ESCAPE else c.VK_RETURN);
         for (0..250) |_| {
-            if (c.IsWindow(popup) == 0 and c.IsWindowEnabled(hwnd) != 0) break;
+            if (promptKind(popup) == 0 and c.IsWindowEnabled(hwnd) != 0) break;
             c.Sleep(10);
-        } else return error.PromptTimeout;
+        } else {
+            std.debug.print("Prompt still open kind={d} window={} enabled={}\n", .{ promptKind(hwnd), c.IsWindow(hwnd) != 0, c.IsWindowEnabled(hwnd) != 0 });
+            return error.PromptTimeout;
+        }
+        if (i == 0) {
+            if (c.PostMessageW(hwnd, c.WM_CHAR, '!', 1) == 0) return error.ModalKeyFailed;
+            try waitTitle(c.GetProcessId(child.id.?), "prompt-input-isolated");
+        }
         if (expected.len != 0) try expectLivePrefix(@src().line, io, child.stderr.?, "termole: pipe process exited (23)\n");
         const actual = try dir.readFileAlloc(io, path, a, .limited(2048));
         if (!std.mem.eql(u8, actual, expected)) {
@@ -1516,7 +1529,7 @@ fn checkUrlLaunch(io: std.Io, a: std.mem.Allocator, exe: []const u8, probe: []co
 fn reloadDuringPrompt(io: std.Io, exe: []const u8, owner: u32, hwnd: c.HWND, popup: c.HWND, task: c.HANDLE) !void {
     try expectStage(hwnd, owner, .prepare, 1);
     try expectStage(hwnd, owner, .cancel, 1);
-    if (try waitLinkPrompt(hwnd) != popup or c.IsWindowEnabled(hwnd) != 0) return error.PromptLostOnCancel;
+    if (try waitLinkPrompt(hwnd) != popup or c.IsWindowEnabled(hwnd) == 0) return error.PromptLostOnCancel;
     var buf: [16]u8 = undefined;
     const pid = try std.fmt.bufPrint(&buf, "{d}", .{owner});
     var reload = try std.process.spawn(io, .{ .argv = &.{ exe, "reload", pid } });
@@ -1525,7 +1538,7 @@ fn reloadDuringPrompt(io: std.Io, exe: []const u8, owner: u32, hwnd: c.HWND, pop
     const status = try reload.wait(io);
     if (status != .exited or status.exited != 0) return error.ReloadFailed;
     for (0..100) |_| {
-        if (c.IsWindow(popup) == 0 and c.IsWindowEnabled(hwnd) != 0) break;
+        if (promptKind(popup) == 0 and c.IsWindowEnabled(hwnd) != 0) break;
         c.Sleep(10);
     } else return error.StaleConfirmation;
     if (try windows(owner, 1) != hwnd or c.WaitForSingleObject(task, 0) != c.WAIT_TIMEOUT) return error.PipeWindowReplaced;
@@ -1556,7 +1569,7 @@ fn checkBlockedExit(io: std.Io, exe: []const u8, self: []const u8, pid: []const 
             const hwnd = try windows(owner, 1);
             if (c.WaitForSingleObject(task, 50) != c.WAIT_TIMEOUT) return error.PrematureTaskExit;
             // Confirm the nested USER32 loop is active before ending the caller
-            // or closing the disabled owner. Never approve the URL.
+            // or closing the owner. Never approve the URL.
             if (std.mem.eql(u8, case.mode, "menu") or std.mem.eql(u8, case.mode, "move")) {
                 try enterSystemLoop(hwnd, std.mem.eql(u8, case.mode, "menu"));
             } else if (!std.mem.eql(u8, case.mode, "plain")) {
@@ -1715,7 +1728,9 @@ pub fn main(init: std.process.Init) !void {
         if (c.SetConsoleMode(input, c.ENABLE_VIRTUAL_TERMINAL_INPUT) == 0) return error.ConsoleMode;
         try std.Io.File.stdout().writeStreamingAll(io, "\x1b]8;;" ++ test_uri ++ "\x07https://other.invalid\x1b]8;;\x07\r\nid:AB 42 rev:dead\x1bP+q5846\x1b\\");
         expectModeReply(input, "\x1bP1+r5846\x1b\\", null, 0, 126);
-        try std.Io.File.stdout().writeStreamingAll(io, "\x1b]2;url-launch-ready\x07");
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b[?1000h\x1b[?1006h\x1b]2;url-launch-ready\x07");
+        expectModeReply(input, "!", null, 0, 127);
+        try std.Io.File.stdout().writeStreamingAll(io, "\x1b[?1000l\x1b[?1006l\x1b]2;prompt-input-isolated\x07");
         return;
     }
     if (std.mem.eql(u8, first_arg, "--regex-sink")) {

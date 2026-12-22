@@ -1023,7 +1023,10 @@ const Caption = struct {
     }
 };
 
+const Confirmation = @import("confirmation.zig");
+
 const Overlay = struct {
+    prompt: ?*Confirmation.Prompt = null,
     title: []const u16 = &.{},
     buttons: [3]grid.Rgb = @splat(.{}),
     maximized: bool = false,
@@ -2383,7 +2386,7 @@ const Renderer = struct {
         self.band = null;
         if (self.partial_chain != null and !cfg.damage_whole_window and !flash and
             self.metrics.caption == 0 and overlay.links == null and overlay.timer == null and
-            overlay.search == null and Indicator.resolve(view, cfg, &label) == null)
+            overlay.prompt == null and overlay.search == null and Indicator.resolve(view, cfg, &label) == null)
         {
             self.band = self.damage.update(.{
                 .width = rc.right,
@@ -2437,6 +2440,54 @@ const Renderer = struct {
         const status = self.chain.*.lpVtbl.*.Present.?(self.chain, 1, 0);
         if (status != 0) self.damage.state = null;
         if (status < 0) return error.PresentFailed;
+    }
+
+    fn promptRect(self: *Renderer, rect: Confirmation.Rect) c.D2D1_RECT_F {
+        const m = self.metrics;
+        return .{
+            .left = @floatFromInt(m.left + rect.x * m.width),
+            .top = @floatFromInt(m.top + rect.y * m.height),
+            .right = @floatFromInt(m.left + (rect.x + rect.w) * m.width),
+            .bottom = @floatFromInt(m.top + (rect.y + rect.h) * m.height),
+        };
+    }
+
+    fn promptLabel(self: *Renderer, mask: ?*?GammaInk, text: []const u16, rect: Confirmation.Rect, colors: [2]grid.Rgb) void {
+        if (text.len == 0) return;
+        self.drawLabel(mask, text, self.faceFor(text, 0), colors[0], colors[1], self.promptRect(rect));
+    }
+
+    fn drawPrompt(self: *Renderer, prompt: *Confirmation.Prompt, view: *const grid.Grid, theme: *const Config.Colors, mask: ?*?GammaInk) void {
+        const rt = self.target;
+        const brush: [*c]c.ID2D1Brush = @ptrCast(self.brush);
+        const box = prompt.box;
+        const header = theme.indicator_colors orelse [2]grid.Rgb{ view.indicator_fg, view.indicator_bg };
+        const body = [2]grid.Rgb{ view.foreground, view.background };
+        const highlight = theme.search_match orelse view.search_match;
+        self.tint(header[1]);
+        rt.*.lpVtbl.*.FillRectangle.?(rt, &self.promptRect(box), brush);
+        const title = prompt.kind.title();
+        const span = if (prompt.bar) box.w - 18 else box.w - 2;
+        for (0..prompt.header_rows) |i| {
+            self.promptLabel(mask, title[i * span .. @min(title.len, (i + 1) * span)], .{ .x = box.x + 1, .y = box.y + i, .w = span, .h = 1 }, header);
+        }
+        if (prompt.visible != 0) {
+            self.tint(body[1]);
+            rt.*.lpVtbl.*.FillRectangle.?(rt, &self.promptRect(.{ .x = box.x, .y = box.y + prompt.header_rows, .w = box.w, .h = prompt.visible }), brush);
+            for (prompt.lines.items[prompt.offset..][0..prompt.visible], 0..) |line, i| {
+                self.promptLabel(mask, line, .{ .x = box.x + 1, .y = box.y + prompt.header_rows + i, .w = box.w - 2, .h = 1 }, body);
+            }
+            if (prompt.lines.items.len > prompt.visible and box.w >= title.len + 14)
+                self.promptLabel(mask, wide("PgUp/PgDn"), .{ .x = box.x + box.w - 11, .y = box.y, .w = 10, .h = 1 }, header);
+        }
+        for (prompt.buttons, 0..) |button, i| {
+            const selected = prompt.selected == (i == 1);
+            const pair = if (selected) highlight else body;
+            self.tint(pair[1]);
+            rt.*.lpVtbl.*.FillRectangle.?(rt, &self.promptRect(button), brush);
+            const word: []const u16 = if (button.w < 5) (if (i == 0) wide("No") else wide("Yes")) else if (i == 0) (if (selected) wide("[No]") else wide("No")) else (if (selected) wide("[Yes]") else wide("Yes"));
+            self.promptLabel(mask, word, .{ .x = button.x + (button.w -| word.len) / 2, .y = button.y, .w = button.w, .h = 1 }, pair);
+        }
     }
 
     fn paintFrame(self: *Renderer, rc: c.RECT, cells: []const grid.Glyph, view: *const grid.Grid, cursor: ?Terminal.Cell, cfg: *const Config, theme: *const Config.Colors, overlay: Overlay, flash: bool) !void {
@@ -2712,6 +2763,7 @@ const Renderer = struct {
             self.brush.*.lpVtbl.*.SetColor.?(self.brush, &flash_color);
             api.FillRectangle.?(rt, &.{ .left = 0, .top = 0, .right = @floatFromInt(rc.right), .bottom = @floatFromInt(rc.bottom) }, brush);
         }
+        if (overlay.prompt) |prompt| self.drawPrompt(prompt, view, theme, labels);
         if (m.caption != 0) Caption.init(m, rc.right).paint(self, cfg, view, overlay);
         if (m.border != 0) {
             self.tint(cfg.border_color orelse cfg.caption_color orelse view.foreground);
@@ -3920,10 +3972,9 @@ fn checkModalExit(state: *Window) !void {
                 },
                 .grant => {
                     _ = c.SendMessageW(hwnd, c.WM_ACTIVATEAPP, 1, 0);
-                    const popup = c.GetWindow(hwnd, c.GW_ENABLEDPOPUP);
-                    if (popup != null and c.GetWindow(popup, c.GW_OWNER) == hwnd and
-                        c.GetWindowThreadProcessId(popup, null) == c.GetCurrentThreadId() and
-                        c.EndDialog(popup, c.IDYES) != 0) return;
+                    _ = c.SendMessageW(hwnd, c.WM_KEYDOWN, c.VK_TAB, 1);
+                    _ = c.SendMessageW(hwnd, c.WM_KEYDOWN, c.VK_RETURN, 1);
+                    return;
                 },
             }
             cancelled = window.confirmation == .cancelled;
@@ -3942,7 +3993,7 @@ fn checkModalExit(state: *Window) !void {
             const id = ClipboardProbe.timer_id;
             try std.testing.expect(c.SetTimer(state.hwnd, id, 50, ClipboardProbe.tick) != 0);
             defer _ = c.KillTimer(state.hwnd, id);
-            const granted = state.confirmClipboard(wide("Automatic clipboard test"));
+            const granted = state.confirmClipboard(.clipboard);
             if (!ClipboardProbe.fired) {
                 try std.testing.expect(!granted);
                 continue;
@@ -4010,7 +4061,7 @@ fn checkModalExit(state: *Window) !void {
         try std.testing.expect(!state.sessionExpired());
         try std.testing.expect(c.SetTimer(state.hwnd, 12, 50, Probe.tick) != 0);
         defer _ = c.KillTimer(state.hwnd, 12);
-        try std.testing.expect(!state.confirm(wide("Automatic cancellation test"), wide("Termole test"), 0));
+        try std.testing.expect(!state.confirm(.clipboard, &.{}));
         try std.testing.expect(Probe.ticks > 0 and Probe.ticks < 40);
         try std.testing.expectEqual(1, state.pending.items.len);
         try std.testing.expect(state.confirmation == .idle and !state.closing.load(.acquire) and state.sessionExpired());
@@ -4231,14 +4282,14 @@ fn checkClipboardCommands() !void {
     stage = "modal exit";
     try checkModalExit(&state);
     stage = "queued commands after close";
-    // The dialog pumps posted commands even before the main loop can
+    // The prompt pumps posted commands even before the main loop can
     // observe closing. Later requests must not change the target window.
     defer state.discardCommands();
     state.terminal.clearSelection();
     try Window.postCommand(&state, .close);
     try Window.postCommand(&state, .{ .select = .{ .start = .{ .x = 0, .y = 0 }, .end = .{ .x = 1, .y = 0 }, .rectangle = true } });
     try Window.postCommand(&state, .{ .send = "stale" });
-    try std.testing.expect(!state.confirm(wide("Queued close test"), wide("Termole test"), 0));
+    try std.testing.expect(!state.confirm(.clipboard, &.{}));
     try std.testing.expect(state.closing.load(.acquire));
     _ = c.SendMessageW(hwnd, command_message, 0, 0);
     try std.testing.expectEqual(2, state.pending.items.len);
@@ -6562,6 +6613,7 @@ const Window = struct {
     hwnd: c.HWND = null,
     task: ?*Session = null,
     owners: Session.Owners = .{},
+    prompt: ?*Confirmation.Prompt = null,
     confirmation: enum { idle, pending, cancelled } = .idle,
     clipboard_prompt: bool = false,
     clipboard_reset: u64 = 0,
@@ -7464,24 +7516,86 @@ const Window = struct {
         if (self.sizing) _ = c.PostMessageW(self.hwnd, c.WM_CANCELMODE, 0, 0);
         if (self.confirmation == .idle) return;
         self.confirmation = .cancelled;
-        var popup = c.GetWindow(self.hwnd, c.GW_ENABLEDPOPUP);
-        if (popup == null or popup == self.hwnd) popup = c.GetLastActivePopup(self.hwnd);
-        if (popup != null and c.GetWindow(popup, c.GW_OWNER) == self.hwnd and
-            c.GetWindowThreadProcessId(popup, null) == c.GetCurrentThreadId())
-            _ = c.EndDialog(popup, c.IDNO);
     }
 
-    fn confirm(self: *Window, prompt: c.LPCWSTR, caption: c.LPCWSTR, icon: c.UINT) bool {
+    fn confirm(self: *Window, kind: Confirmation.Kind, detail: []const u16) bool {
         if (self.confirmation != .idle or self.sessionExpired()) return false;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var prompt = Confirmation.Prompt{ .kind = kind, .detail = Confirmation.preview(arena.allocator(), detail) catch return false };
+        defer prompt.deinit();
+        self.prompt = &prompt;
         self.confirmation = .pending;
         defer {
+            _ = c.RemovePropW(self.hwnd, wide("Termole.Confirmation"));
+            self.prompt = null;
             self.confirmation = .idle;
             _ = self.watchModal();
+            _ = c.InvalidateRect(self.hwnd, null, 0);
         }
         if (!self.watchModal()) return false;
-        const flags: c.UINT = c.MB_YESNO | c.MB_DEFBUTTON2;
-        return c.MessageBoxW(self.hwnd, prompt, caption, flags | icon) == c.IDYES and
-            self.confirmation == .pending and !self.sessionExpired();
+        self.restorePointer();
+        _ = c.InvalidateRect(self.hwnd, null, 0);
+        _ = c.UpdateWindow(self.hwnd);
+        // Expose only the action kind, never clipboard data or command text.
+        _ = c.SetPropW(self.hwnd, wide("Termole.Confirmation"), @ptrFromInt(@backingInt(kind)));
+        // Keep the caller's snapshot alive. Pump paint, session teardown and
+        // reload requests without translating prompt keys into WM_CHAR.
+        while (self.confirmation == .pending and prompt.result == null and !self.sessionExpired()) {
+            var msg: c.MSG = undefined;
+            const status = c.GetMessageW(&msg, null, 0, 0);
+            if (status <= 0) {
+                if (status == 0) c.PostQuitMessage(@truncate(@as(isize, @bitCast(msg.wParam))));
+                return false;
+            }
+            _ = c.DispatchMessageW(&msg);
+        }
+        return self.confirmation == .pending and prompt.result == true and !self.sessionExpired();
+    }
+
+    fn promptInput(self: *Window, msg: c.UINT, w: c.WPARAM, l: c.LPARAM) bool {
+        const prompt = self.prompt orelse return false;
+        switch (msg) {
+            c.WM_KEYDOWN, c.WM_SYSKEYDOWN, c.WM_KEYUP, c.WM_SYSKEYUP => {
+                const up = msg == c.WM_KEYUP or msg == c.WM_SYSKEYUP;
+                if (w < 256) {
+                    self.consumed[w] = !up;
+                    if (w == c.VK_RETURN and l & (1 << 24) != 0) self.consumed[w + 256] = !up;
+                }
+                if (up) return true;
+                if (msg == c.WM_SYSKEYDOWN and w == c.VK_F4) return false;
+                if (l & (1 << 30) != 0 and w != c.VK_PRIOR and w != c.VK_NEXT) return true;
+                switch (w) {
+                    c.VK_TAB, c.VK_LEFT, c.VK_RIGHT, c.VK_UP, c.VK_DOWN => prompt.selected = !prompt.selected,
+                    c.VK_RETURN => prompt.result = prompt.selected,
+                    c.VK_ESCAPE => prompt.result = false,
+                    c.VK_PRIOR, c.VK_NEXT => prompt.scroll(w == c.VK_NEXT),
+                    else => {},
+                }
+            },
+            c.WM_LBUTTONDOWN, c.WM_LBUTTONUP => {
+                const m = self.renderer.metrics;
+                const bits: usize = @bitCast(l);
+                const x: i32 = @as(i16, @bitCast(@as(u16, @truncate(bits))));
+                const y: i32 = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16))));
+                const hit = if (x >= m.left and y >= m.top and m.width > 0 and m.height > 0)
+                    prompt.hit((@as(usize, @intCast(x)) - m.left) / m.width, (@as(usize, @intCast(y)) - m.top) / m.height)
+                else
+                    null;
+                if (msg == c.WM_LBUTTONDOWN) {
+                    prompt.pressed = hit;
+                    if (hit) |choice| prompt.selected = choice;
+                } else {
+                    if (hit != null and hit == prompt.pressed) prompt.result = hit;
+                    prompt.pressed = null;
+                }
+            },
+            c.WM_MOUSEWHEEL => prompt.scroll(@as(i16, @bitCast(@as(u16, @truncate(w >> 16)))) < 0),
+            c.WM_POINTERDOWN, c.WM_POINTERUPDATE, c.WM_POINTERUP, c.WM_CONTEXTMENU, c.WM_CHAR, c.WM_SYSCHAR, c.WM_DEADCHAR, c.WM_SYSDEADCHAR, c.WM_UNICHAR, c.WM_PASTE, c.WM_APPCOMMAND, c.WM_IME_CHAR, c.WM_IME_STARTCOMPOSITION, c.WM_IME_COMPOSITION, c.WM_IME_ENDCOMPOSITION, c.WM_MOUSEMOVE, c.WM_LBUTTONDBLCLK, c.WM_RBUTTONDOWN, c.WM_RBUTTONUP, c.WM_RBUTTONDBLCLK, c.WM_MBUTTONDOWN, c.WM_MBUTTONUP, c.WM_MBUTTONDBLCLK, c.WM_XBUTTONDOWN, c.WM_XBUTTONUP, c.WM_XBUTTONDBLCLK, c.WM_MOUSEHWHEEL => return true,
+            else => return false,
+        }
+        if (self.hwnd != null) _ = c.InvalidateRect(self.hwnd, null, 0);
+        return true;
     }
 
     fn useLink(self: *Window, uri: []const u8, copy_only: bool) !bool {
@@ -7496,13 +7610,13 @@ const Window = struct {
             const a = temp.allocator();
             const line = try Regex.urlCommand(a, template, uri);
             const prompt = try std.unicode.utf8ToUtf16LeAllocZ(a, line);
-            if (self.confirm(prompt.ptr, wide("Termole — Open URL with this command?"), c.MB_ICONQUESTION))
+            if (self.confirm(.launcher, prompt))
                 try self.pipes.start(line, &.{}, null, self.settings.environment);
             return true;
         }
         const target = try std.unicode.utf8ToUtf16LeAllocZ(allocator, uri);
         defer allocator.free(target);
-        if (self.confirm(target.ptr, wide("Termole — Open this URL?"), c.MB_ICONQUESTION)) {
+        if (self.confirm(.link, target)) {
             if (@intFromPtr(c.ShellExecuteW(self.hwnd, wide("open"), target.ptr, null, null, c.SW_SHOWNORMAL)) <= 32)
                 return error.OpenLinkFailed;
         }
@@ -7635,7 +7749,7 @@ const Window = struct {
 
     fn paste(self: *Window, primary: bool) !void {
         // Encoding normalizes line endings in place. Keep the snapshot intact
-        // even if a confirmation dialog dispatches a new selection.
+        // even if a new selection is dispatched during confirmation.
         const text = if (primary)
             try allocator.dupe(u8, self.primary_text orelse return)
         else
@@ -7651,7 +7765,9 @@ const Window = struct {
         defer allocator.free(output);
         const bytes = self.encodePaste(text, output, false) catch |err| switch (err) {
             error.ConfirmPaste => blk: {
-                if (!self.confirm(wide("Pasting this text may execute commands. Continue?"), wide("Termole"), c.MB_ICONWARNING)) return;
+                const preview = try std.unicode.utf8ToUtf16LeAlloc(allocator, text);
+                defer allocator.free(preview);
+                if (!self.confirm(.paste, preview)) return;
                 break :blk try self.encodePaste(text, output, true);
             },
             else => return err,
@@ -8066,11 +8182,11 @@ const Window = struct {
         return reply;
     }
 
-    fn confirmClipboard(self: *Window, prompt: c.LPCWSTR) bool {
+    fn confirmClipboard(self: *Window, kind: Confirmation.Kind) bool {
         if (self.confirmation != .idle) return false;
         self.clipboard_prompt = true;
         defer self.clipboard_prompt = false;
-        return self.confirm(prompt, wide("Termole"), c.MB_ICONWARNING);
+        return self.confirm(kind, &.{});
     }
 
     fn clipboardCurrent(self: *const Window, reset: u64) bool {
@@ -8086,8 +8202,7 @@ const Window = struct {
                 // source after the user grants access.
                 request.target = self.clipboardSource(request) orelse continue;
                 request.alternate = null;
-                const prompt = if (request.target == 'c') wide("Allow the terminal program to read the Windows clipboard?") else wide("Allow the terminal program to read the primary selection?");
-                if (!self.confirmClipboard(prompt)) return;
+                if (!self.confirmClipboard(if (request.target == 'c') .clipboard else .primary)) return;
                 if (!self.clipboardCurrent(reset) or c.GetFocus() != self.hwnd or (self.settings.osc52 != .enabled and self.settings.osc52 != .@"paste-enabled")) return;
             }
             if (try self.exchangeClipboard(request)) |reply| {
@@ -8320,7 +8435,7 @@ const Window = struct {
                 const line = try Regex.command(temp.allocator(), template, item.uri);
                 self.endLinks();
                 const prompt = try std.unicode.utf8ToUtf16LeAllocZ(temp.allocator(), line);
-                if (self.confirm(prompt.ptr, wide("Termole — Run this command?"), c.MB_ICONQUESTION))
+                if (self.confirm(.command, prompt))
                     try self.pipes.start(line, &.{}, null, self.settings.environment);
                 return;
             }
@@ -8356,7 +8471,7 @@ const Window = struct {
         var measurement = FrameTimer.begin(&self.settings);
         const timer = if (measurement) |*value| value else null;
         var title: [1024]u16 = undefined;
-        var overlay = Overlay{ .timer = timer };
+        var overlay = Overlay{ .timer = timer, .prompt = self.prompt };
         if (self.renderer.metrics.caption != 0) {
             overlay.title = title[0..@intCast(c.GetWindowTextW(self.hwnd, &title, title.len))];
             overlay.maximized = c.IsZoomed(self.hwnd) != 0;
@@ -8367,6 +8482,10 @@ const Window = struct {
             if (timer) |value| value.report(self.peer);
         };
         if (self.links) |*mode| {
+            if (self.prompt) |p| p.layout(self.view.columns, self.view.state.rows) catch {
+                self.cancelModal();
+                return;
+            };
             self.updateBlink(0, false, false);
             overlay.links = mode;
             try self.renderer.paint(self.hwnd, mode.cells, &self.view, null, &self.settings, overlay, self.flashing);
@@ -8390,7 +8509,7 @@ const Window = struct {
             defer c.ReleaseSRWLockExclusive(&self.lock);
             self.batch.cancel();
             const delay = try self.terminal.renderDelay(c.GetTickCount64());
-            if (delay != 0 and self.search == null and c.SetTimer(self.hwnd, 8, delay, null) != 0) return;
+            if (delay != 0 and self.prompt == null and self.search == null and c.SetTimer(self.hwnd, 8, delay, null) != 0) return;
             if (self.search) |*search| {
                 if (!self.search_pending and self.query.text.items.len != 0 and search.stale())
                     self.search_pending = c.SetTimer(self.hwnd, 10, 150, null) != 0;
@@ -8417,6 +8536,10 @@ const Window = struct {
         const box = if (self.unicode_input) |entry| entry.box(&codepoint) else if (self.search) |search| try SearchBox.init(arena.allocator(), &self.query, search.position, search.total) else null;
         overlay.images = images;
         overlay.search = box;
+        if (self.prompt) |p| p.layout(self.view.columns, self.view.state.rows) catch {
+            self.cancelModal();
+            return;
+        };
         try self.renderer.paint(self.hwnd, cells, &self.view, if (hide or box != null) null else cursor, &self.settings, overlay, self.flashing);
         rendered = true;
     }
@@ -8504,8 +8627,10 @@ const Window = struct {
     }
 
     fn focus(self: *Window, gained: bool) !void {
-        // The owned confirmation dialog temporarily takes keyboard focus.
-        if (!gained and !self.clipboard_prompt) self.clipboard_reset +%= 1;
+        if (!gained) {
+            self.clipboard_reset +%= 1;
+            if (self.clipboard_prompt) self.cancelModal();
+        }
         if (gained and !self.notification_content.allowed(self.settings.inhibit_focused, true, true)) self.removeNotification();
         var buf: [8]u8 = undefined;
         const bytes = blk: {
@@ -10832,6 +10957,7 @@ test "touch retains fractional cells and locks scrolling or dragging across time
 
 fn procedure(hwnd: c.HWND, msg: c.UINT, w: c.WPARAM, l: c.LPARAM) callconv(.c) c.LRESULT {
     const state = active orelse return c.DefWindowProcW(hwnd, msg, w, l);
+    if (state.promptInput(msg, w, l)) return 0;
     if (state.pressed_caption) |pressed| switch (msg) {
         c.WM_CANCELMODE, c.WM_CAPTURECHANGED => state.pressed_caption = null,
         c.WM_MOUSEMOVE => return 0,
@@ -10993,8 +11119,6 @@ fn procedure(hwnd: c.HWND, msg: c.UINT, w: c.WPARAM, l: c.LPARAM) callconv(.c) c
             _ = c.InvalidateRect(hwnd, null, 0);
             return c.DefWindowProcW(hwnd, msg, w, l);
         },
-        // The prompt takes focus from its owner. Only leaving the UI
-        // thread's activation group invalidates the pending grant.
         c.WM_ACTIVATEAPP => if (w == 0 and state.clipboard_prompt) {
             state.cancelModal();
         },
@@ -11383,4 +11507,123 @@ pub fn run(source: Config.Source, command: ?[]const u8, connection: ?@import("se
         }
     }
     return status orelse 1;
+}
+
+test "offscreen Direct2D confirmation prompts use the grid without changing terminal history" {
+    try register();
+    defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
+    const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("Termole prompts"), c.WS_POPUP, 0, 0, 880, 460, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
+    defer _ = c.DestroyWindow(hwnd);
+    var cfg = Config{ .surface_bit_depth = .@"8-bit" };
+    var r = try Renderer.initConfigured(Metrics.fromDpi(96, 96, .{}, &cfg), &cfg);
+    defer r.deinit();
+    try r.createTarget(hwnd, 880, 460, c.D3D_DRIVER_TYPE_WARP);
+    const m = r.metrics;
+    var term = try Terminal.init(56, 12);
+    defer term.deinit();
+    term.write("history\r\n" ++ "first\r\nsecond\r\nthird\r\nfourth\r\nfifth\r\nsixth\r\nseventh\r\neighth\r\nninth\r\ntenth\r\nlast\r\n");
+    const before = try term.text(std.testing.allocator, .scrollback);
+    defer std.testing.allocator.free(before);
+    var view = try grid.Grid.init();
+    defer view.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try term.beginFrame(&view);
+    const cells = try view.finish(arena.allocator());
+    view.indicator_fg = .{ .r = 255, .g = 255, .b = 255 };
+    view.indicator_bg = .{ .r = 10, .g = 130, .b = 30 };
+    view.search_match = .{ view.indicator_fg, .{ .r = 220, .g = 20, .b = 40 } };
+    for ([_]bool{ false, true }) |preview| {
+        var p = Confirmation.Prompt{ .kind = if (preview) .paste else .clipboard, .detail = if (preview) wide("first line\nsecond line") else &.{} };
+        defer p.deinit();
+        try p.layout(56, 12);
+        try std.testing.expectEqual(!preview, p.bar);
+        try std.testing.expectEqual(@as(usize, if (preview) 4 else 11), p.box.y);
+        try r.draw(hwnd, cells, &view, null, &cfg, .{ .prompt = &p }, false);
+        const frame = try readWarpFrame(&r);
+        defer std.testing.allocator.free(frame.pixels);
+        const top = m.top + p.box.y * m.height;
+        const left = m.left + p.box.x * m.width;
+        const header = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, left, top);
+        try std.testing.expect(header.g > header.r and header.g > header.b);
+        const no = p.buttons[0];
+        const choice = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, m.left + no.x * m.width, m.top + no.y * m.height);
+        try std.testing.expect(choice.r > choice.g and choice.r > choice.b);
+        var ink: usize = 0;
+        for (top..top + m.height) |y| for (left + m.width..left + 10 * m.width) |x| {
+            const px = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, x, y);
+            if (px.r > 80 and px.b > 80) ink += 1;
+        };
+        try std.testing.expect(ink > 0);
+    }
+    const after = try term.text(std.testing.allocator, .scrollback);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "clipboard application commands and preview confirmations capture keyboard and mouse" {
+    var state = Window{
+        .hwnd = null,
+        .source = .{ .io = std.testing.io, .path = null },
+        .settings = .{},
+        .storage = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .renderer = try Renderer.init(Metrics.scaled(96, .{}, 16), wide("Consolas")),
+        .terminal = try Terminal.init(60, 12),
+    };
+    defer state.terminal.deinit();
+    defer state.storage.deinit();
+    defer state.renderer.deinit();
+    const m = state.renderer.metrics;
+    for ([_]bool{ false, true }) |preview| {
+        var p = Confirmation.Prompt{ .kind = if (preview) .paste else .primary, .detail = if (preview) wide("中文🙂\nline two\nline three\nline four\nline five\nline six") else &.{} };
+        defer p.deinit();
+        try p.layout(60, 6);
+        state.prompt = &p;
+        defer state.prompt = null;
+        try std.testing.expect(state.promptInput(c.WM_KEYDOWN, c.VK_RETURN, 1));
+        try std.testing.expect(p.result == false);
+        p.result = null;
+        try std.testing.expect(state.promptInput(c.WM_KEYDOWN, c.VK_RIGHT, 1));
+        try std.testing.expect(state.promptInput(c.WM_KEYDOWN, c.VK_ESCAPE, 1));
+        try std.testing.expect(p.result == false);
+        p.result = null;
+        p.selected = false;
+        try std.testing.expect(state.promptInput(c.WM_KEYDOWN, c.VK_TAB, 1));
+        try std.testing.expect(state.promptInput(c.WM_KEYDOWN, c.VK_RETURN, 1));
+        try std.testing.expect(p.result == true);
+        if (preview) {
+            try std.testing.expect(state.promptInput(c.WM_KEYDOWN, c.VK_NEXT, 1));
+            try std.testing.expect(p.offset > 0);
+            try std.testing.expect(state.promptInput(c.WM_KEYDOWN, c.VK_PRIOR, 1));
+            try std.testing.expectEqual(0, p.offset);
+        }
+        for (p.buttons, 0..) |b, i| {
+            p.result = null;
+            const pos: c.LPARAM = @intCast(((m.top + b.y * m.height + 1) << 16) | (m.left + b.x * m.width + 1));
+            try std.testing.expect(state.promptInput(c.WM_LBUTTONDOWN, c.MK_LBUTTON, pos));
+            try std.testing.expect(p.result == null);
+            try std.testing.expect(state.promptInput(c.WM_LBUTTONUP, 0, pos));
+            try std.testing.expectEqual(i == 1, p.result.?);
+        }
+    }
+}
+
+test "clipboard application commands show safe preview controls and wrap narrow grids" {
+    const original = wide("第1行\r\n第2行\rabc\x1b\u{202e}🙂");
+    const safe = try Confirmation.preview(std.testing.allocator, original);
+    defer std.testing.allocator.free(safe);
+    try std.testing.expectEqualSlices(u16, wide("第1行\n第2行\nabc\u{241b}\u{fffd}🙂"), safe);
+    var prompt = Confirmation.Prompt{ .kind = .paste, .detail = safe };
+    defer prompt.deinit();
+    try std.testing.expectError(error.PromptTooSmall, prompt.layout(10, 2));
+    for (7..90) |cols| {
+        try prompt.layout(cols, 12);
+        try std.testing.expect(prompt.box.x + prompt.box.w <= cols);
+        try std.testing.expect(prompt.visible > 0 and prompt.header_rows > 0);
+        for (prompt.lines.items) |line| _ = try std.unicode.utf16CountCodepoints(line);
+        for (prompt.buttons, 0..) |b, i| {
+            try std.testing.expect(b.x + b.w <= cols);
+            try std.testing.expectEqual(i == 1, prompt.hit(b.x, b.y).?);
+        }
+    }
 }
