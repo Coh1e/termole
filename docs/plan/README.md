@@ -4,7 +4,7 @@
 
 ## 发布 v0.2.5
 
-- [ ] 推送迁移回退修复，发布 v0.2.5 正式版并设为 Latest，核验唯一附件 termole.exe。
+- [x] 已推送 88de59c 并发布 [v0.2.5](https://github.com/Coh1e/termole/releases/tag/v0.2.5) 正式版，已核实 Latest。提交归档 ReleaseSafe 构建与 VT、Shell 复验 58/58 步成功，224/224 项通过。匿名下载唯一附件 termole.exe，版本 0.2.5，SHA-256 与构建产物一致（ba1a02f1e9f14dff786ab4c8d58f8218f9afddbf8d1f0d40e27c5c46db459b6a）。
 
 ## 复核原生 Zig 迁移回退
 
