@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    app.root_module.addWin32ResourceFile(.{ .file = b.path("src/termole.rc") });
     app.root_module.addImport("session", session);
     app.root_module.addImport("vt", vt);
     app.root_module.addImport("metadata", metadata_module);
@@ -405,7 +406,7 @@ pub fn build(b: *std.Build) void {
     _ = fixtures.add("src/.fixture", "");
     _ = fixtures.add("tests/.fixture", "");
     window_tests.setCwd(fixtures.getDirectory());
-    const input_tests = b.addRunArtifact(b.addTest(.{ .root_module = app.root_module, .filters = &.{ "bindings.test.", "modified printable keys", "high resolution wheel", "system cursor resources", "multi-button mouse capture", "URL labels", "regex.test.", "login shell defaults", "automatic log color", "native frame colors", "resize snaps only", "clipboard application commands", "OSC 52 ", "script and selection copy", "search editing", "prompt navigation keys", "font zoom keys", "bell actions", "IME follows", "Unicode entry edits" } }));
+    const input_tests = b.addRunArtifact(b.addTest(.{ .root_module = app.root_module, .filters = &.{ "bindings.test.", "modified printable keys", "high resolution wheel", "system cursor resources", "OSC 99 split PNG", "only active notification clicks", "multi-button mouse capture", "URL labels", "regex.test.", "login shell defaults", "automatic log color", "native frame colors", "resize snaps only", "clipboard application commands", "OSC 52 ", "script and selection copy", "search editing", "prompt navigation keys", "font zoom keys", "bell actions", "IME follows", "Unicode entry edits" } }));
     const script_tests = b.addRunArtifact(b.addTest(.{ .root_module = app.root_module, .filters = &.{"script.test."} }));
     script_tests.setCwd(fixtures.getDirectory());
     b.step("test-script", "Verify QuickJS modules, callbacks and host integration").dependOn(&script_tests.step);

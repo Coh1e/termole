@@ -82,3 +82,11 @@ See [source pins](third_party/libghostty-vt/SOURCE.txt) and the licenses in that
 ## Not bundled
 
 - MinGW-w64 runtime: linked statically; no runtime DLL is shipped.
+
+## Termole application icon
+
+The Digby icon in `src/termole.ico` comes from Coh1e/artwork,
+tag `artwork-2026-11-13`, path `delivery/termole/icon-c.ico`.
+The project code license does not grant rights to the artwork.
+Third-party copying, modification, redistribution or commercial use
+requires explicit permission from Coh1e. See `delivery/usage.md` in that repository.

@@ -2,6 +2,11 @@
 
 在 Windows 10 1809 及以上 x64 系统上用 Zig 实现 foot 可迁移功能与 [设计索引](../design/README.md) 所列能力的超集。用户可以独立运行 Shell 和 TUI，也可以从桌面工作流使用 `--pipe` 启动交互程序，通过标准流交换数据并取得退出状态。
 
+## Termole 图标定稿与双仓同步
+
+- [x] 同步 Artwork C 款到 `src/termole.ico`，嵌入 EXE，设置窗口及临时通知默认图标，保留自定义图标优先。双仓哈希一致，EXE 含 16、32、48、256 四帧，Debug 构建及 `test-input` 61/61 通过。
+- [x] Windows 11 桌面验收通过。EXE、运行中窗口的大小图标、任务栏新增的 Termole 按钮及 Alt+Tab 切换器均显示 C 款。
+
 ## 发布 v0.2.5
 
 - [x] 已推送 88de59c 并发布 [v0.2.5](https://github.com/Coh1e/termole/releases/tag/v0.2.5) 正式版，已核实 Latest。提交归档 ReleaseSafe 构建与 VT、Shell 复验 58/58 步成功，224/224 项通过。匿名下载唯一附件 termole.exe，版本 0.2.5，SHA-256 与构建产物一致（ba1a02f1e9f14dff786ab4c8d58f8218f9afddbf8d1f0d40e27c5c46db459b6a）。

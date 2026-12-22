@@ -7867,6 +7867,10 @@ const Window = struct {
         return null;
     }
 
+    fn applicationIcon() c.HICON {
+        return c.LoadIconW(c.GetModuleHandleW(null), @ptrFromInt(100));
+    }
+
     fn notificationIcon(self: *const Window, message: Terminal.Notification) c.NOTIFYICONDATAW {
         const urgency: u32 = switch (message.urgency) {
             .low => c.NIIF_NONE,
@@ -7877,7 +7881,7 @@ const Window = struct {
             .cbSize = @sizeOf(c.NOTIFYICONDATAW),
             .hWnd = self.hwnd,
             .uID = self.notification_id,
-            .hIcon = c.LoadIconW(null, @ptrFromInt(32512)),
+            .hIcon = applicationIcon(),
             .uFlags = c.NIF_ICON | c.NIF_TIP | c.NIF_INFO | c.NIF_MESSAGE,
             .uCallbackMessage = notification_message,
             .dwInfoFlags = urgency | c.NIIF_RESPECT_QUIET_TIME,
@@ -9316,6 +9320,7 @@ test "only active notification clicks request activation" {
     message.silent = true;
     message.body[0] = 'X';
     const with_body = state.notificationIcon(message);
+    try std.testing.expect(icon.hIcon != null and icon.hIcon == Window.applicationIcon());
     try std.testing.expectEqualSlices(u16, title, std.mem.sliceTo(&with_body.szInfoTitle, 0));
     try std.testing.expectEqualSlices(u16, wide("X"), std.mem.sliceTo(&with_body.szInfo, 0));
     try std.testing.expect(with_body.dwInfoFlags & c.NIIF_NOSOUND != 0);
@@ -11178,7 +11183,7 @@ fn procedure(hwnd: c.HWND, msg: c.UINT, w: c.WPARAM, l: c.LPARAM) callconv(.c) c
 }
 
 pub fn register() !void {
-    const class = c.WNDCLASSW{ .style = c.CS_DBLCLKS, .lpfnWndProc = procedure, .hInstance = c.GetModuleHandleW(null), .lpszClassName = window_class, .hCursor = Window.pointerResource(.arrow) };
+    const class = c.WNDCLASSW{ .style = c.CS_DBLCLKS, .lpfnWndProc = procedure, .hInstance = c.GetModuleHandleW(null), .lpszClassName = window_class, .hIcon = Window.applicationIcon(), .hCursor = Window.pointerResource(.arrow) };
     if (c.RegisterClassW(&class) == 0) return error.RegisterClass;
 }
 
