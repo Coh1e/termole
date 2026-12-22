@@ -2800,6 +2800,8 @@ pub const Terminal = struct {
         pub fn begin(self: *Search, query: []const u8, older: bool, preferred: ?u64) !void {
             if (query.len != 0) try self.syncOrigin();
             const smart = try Smart.init(query, self.terminal.output.padding != null);
+            if (smart == null and self.native != null and std.ascii.eqlIgnoreCase(self.native.?.needle(), query))
+                return self.move(older);
             const native = if (smart == null and query.len != 0) try c.search.Terminal.init(Output.alloc, query) else null;
             if (self.native) |*s| s.deinit(self.terminal.handle);
             self.native = native;
@@ -2982,6 +2984,8 @@ pub const Terminal = struct {
     };
 
     pub fn scroll(self: Terminal, action: Scroll) !void {
+        // Input follows the live viewport. Avoid resetting compression on each key.
+        if (action == .bottom and self.pages().viewport == .active) return;
         const rows: i32 = self.handle.rows;
         self.handle.scrollViewport(switch (action) {
             .top => .top,
@@ -3068,6 +3072,10 @@ pub const Terminal = struct {
     fn readPoints(pin: c.Pin, dest: []u32) usize {
         const cell = pin.rowAndCell().cell;
         if (!cell.hasText()) return 0;
+        if (!cell.hasGrapheme()) {
+            if (dest.len != 0) dest[0] = cell.codepoint();
+            return 1;
+        }
         const tail = pin.grapheme(cell) orelse &.{};
         if (dest.len > tail.len) {
             dest[0] = cell.codepoint();
@@ -3106,8 +3114,10 @@ pub const Terminal = struct {
     }
 
     fn linkField(pin: c.Pin, id: bool) ?[]const u8 {
+        const cell = pin.rowAndCell().cell;
+        if (!cell.hyperlink) return null;
         const page = pin.node.page();
-        const index = page.lookupHyperlink(pin.rowAndCell().cell) orelse return null;
+        const index = page.lookupHyperlink(cell) orelse return null;
         const link = page.hyperlink_set.get(page.memory, index);
         if (!id) return link.uri.slice(page.memory);
         return switch (link.id) {
@@ -5188,7 +5198,12 @@ pub const Terminal = struct {
             const client = self.client;
             const monitor = self.monitor;
             const method = self.width_state.method;
+            // The stream borrows this session name across RIS. Reset only query state.
+            const name = self.capabilities.name;
+            const name_len = self.capabilities.name_len;
             self.clear();
+            self.capabilities.name = name;
+            self.capabilities.name_len = name_len;
             self.width_state.method = method;
             self.client = client;
             self.monitor = monitor;
@@ -9179,4 +9194,67 @@ test "alternate screen and independent sessions preserve primary text" {
     try std.testing.expectEqualStrings("tui", alt);
     try std.testing.expectEqualStrings("primary", primary);
     try std.testing.expectEqualStrings("separate", other);
+}
+
+test "bottom scroll is idle until the viewport leaves the active screen" {
+    var term = try Terminal.init(12, 2);
+    defer term.deinit();
+    term.write("1\r\n2\r\n3");
+    try term.scroll(.top);
+    try std.testing.expect(term.pages().viewport != .active);
+    try term.scroll(.bottom);
+    try std.testing.expect(term.pages().viewport == .active);
+    const serial = term.handle.compressionActivity();
+    for (0..64) |_| try term.scroll(.bottom);
+    try std.testing.expectEqual(serial, term.handle.compressionActivity());
+}
+
+test "submitting the same native query advances the existing search" {
+    var term = try Terminal.init(20, 3);
+    defer term.deinit();
+    term.write("find\r\nfind");
+    var search = try Terminal.Search.init(term);
+    defer search.deinit();
+    try search.update("find");
+    try std.testing.expectEqual(1, search.position);
+    try search.update("find");
+    try std.testing.expectEqual(2, search.position);
+    try search.begin("find", false, null);
+    try std.testing.expectEqual(1, search.position);
+}
+
+test "RIS preserves session terminfo name for native and local queries" {
+    var term = try Terminal.init(20, 3);
+    defer term.deinit();
+    try term.setTerminfoName("xterm");
+    term.write("\x1bc\x1bP+q544e;6e616d65\x1b\\");
+    try std.testing.expectEqualStrings("\x1bP1+r544e=787465726D\x1b\\\x1bP1+r6e616d65=787465726D\x1b\\", term.takeAlerts().replies());
+}
+
+test "OSC 66 longest inline glyph expands selection on a middle row" {
+    var term = try Terminal.init(12, 3);
+    defer term.deinit();
+    var view = try grid.Grid.init();
+    defer view.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const long: [grid.Sized.limit]u8 = @splat('z');
+    term.write("abc\r\n\x1b]66;w=5;" ++ long ++ "\x07!\r\nabc");
+    try term.selectRange(.{ .start = .{ .x = 2, .y = 0 }, .end = .{ .x = 2, .y = 2 }, .rectangle = true });
+    try term.beginFrame(&view);
+    const cells = try view.finish(arena.allocator());
+    for (cells) |cell| {
+        if (cell.y == 1) try std.testing.expectEqual(cell.x < 5, cell.explicit_bg);
+    }
+}
+
+test "mouse reports before layout have valid default geometry" {
+    var term = try Terminal.init(80, 24);
+    defer term.deinit();
+    term.write("\x1b[?1000h\x1b[?1006h");
+    var mouse = try Mouse.init();
+    defer mouse.deinit();
+    var buf: [128]u8 = undefined;
+    const event = Mouse.Event{ .action = .press, .button = .left, .x = 0, .y = 0 };
+    try std.testing.expectEqualStrings("\x1b[<0;1;1M", (try mouse.encode(term.handle, event, &buf)).?);
 }

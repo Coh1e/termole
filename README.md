@@ -6,9 +6,9 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 从 v0.2.2 升级时，请将 `applet -- PROGRAM` 改为 `--pipe -e PROGRAM`。旧子命令已移除。脚本请改用 [termole.run 的管道选项](#从脚本启动管道任务)。
 
-## 下载并运行 v0.2.4
+## 下载并运行 v0.2.5
 
-[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.4/termole.exe)
+[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.5/termole.exe)
 
 只需下载这一个文件，双击即可打开默认 Shell。无需安装或解压。目标系统为 Windows 10 1809 及以上版本（x64），已在 Windows 11 x64 验证，Windows 10 1809 和早期 Windows 11 尚未实机验证。
 
@@ -22,9 +22,9 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 首次启动终端时，程序会在用户临时目录的 `Termole-ConPTY-1.25.261109001` 子目录中展开内嵌的微软运行库，加载前逐字节核对。缓存不可用时回退到系统 ConPTY，部分终端控制序列可能被系统拦截。
 
-v0.2.4 已修复管道结果丢失的问题，支持 CMD 和 PowerShell 直接等待进程并接收结果。Windows 11 24H2（内部版本 26100）及以上使用内嵌的[控制台分配策略](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy)，双击只打开 Termole 窗口。仍以 Windows 10 1809 x64 为最低目标，较旧系统双击时可能出现额外控制台。
+Termole 支持 CMD 和 PowerShell 直接等待进程并接收结果。Windows 11 24H2（内部版本 26100）及以上使用内嵌的[控制台分配策略](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy)，双击只打开 Termole 窗口。仍以 Windows 10 1809 x64 为最低目标，较旧系统双击时可能出现额外控制台。
 
-[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.4) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.4/docs/plan/parity/results.md)
+[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.5) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.5/docs/plan/parity/results.md)
 
 ## 构建和测试 Zig 版
 

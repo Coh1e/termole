@@ -239,7 +239,12 @@ pub const Grid = struct {
         const raw = self.cells.items(.raw)[x];
         if (!raw.hasText()) return &.{};
         const rest = if (raw.hasGrapheme()) self.cells.items(.grapheme)[x] else &.{};
-        const cap = 4 * (1 + rest.len);
+        var cap = 4 * (1 + rest.len);
+        if (cap > scratch.len) {
+            // A full OSC 66 cluster fits by encoded length, not by its worst-case bound.
+            cap = try std.unicode.utf8CodepointSequenceLength(raw.codepoint());
+            for (rest) |cp| cap += try std.unicode.utf8CodepointSequenceLength(cp);
+        }
         const bytes = if (cap <= scratch.len) scratch else if (arena) |a| try a.alloc(u8, cap) else return &.{};
         var n: usize = try std.unicode.utf8Encode(raw.codepoint(), bytes);
         for (rest) |cp| n += try std.unicode.utf8Encode(cp, bytes[n..]);
@@ -251,21 +256,21 @@ pub const Grid = struct {
         const buf = try self.clusterBytes(self.x_index, &scratch, arena);
 
         if (buf.len == 0) return &.{};
-        if (self.marker) |*marker| if (std.mem.startsWith(u8, buf.ptr[0..buf.len], marker)) {
-            const sized = Sized.decode(buf.ptr[0..buf.len], self.items);
+        if (self.marker) |*marker| if (std.mem.startsWith(u8, buf, marker)) {
+            const sized = Sized.decode(buf, self.items);
             forced.* = sized.columns;
             spacer.* = sized.columns == 0;
             return std.unicode.utf8ToUtf16LeAlloc(arena, sized.payload());
         };
-        return std.unicode.utf8ToUtf16LeAlloc(arena, buf.ptr[0..buf.len]);
+        return std.unicode.utf8ToUtf16LeAlloc(arena, buf);
     }
 
     fn sizedWidthAt(self: *Grid, x: u16) !?u16 {
         var scratch: [Sized.max_len]u8 = undefined;
         const buf = try self.clusterBytes(x, &scratch, null);
 
-        if (!std.mem.startsWith(u8, scratch[0..buf.len], &self.marker.?)) return null;
-        return Sized.decode(scratch[0..buf.len], self.items).columns;
+        if (!std.mem.startsWith(u8, buf, &self.marker.?)) return null;
+        return Sized.decode(buf, self.items).columns;
     }
 
     // Resolve a rectangle before concealing text. An overwrite can separate

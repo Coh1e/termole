@@ -2,7 +2,12 @@ const c = @import("ghostty");
 const std = @import("std");
 const Mouse = @This();
 
-size: @FieldType(c.input.MouseEncodeOptions, "size") = undefined,
+// A report may arrive before the first layout supplies cell metrics.
+size: @FieldType(c.input.MouseEncodeOptions, "size") = .{
+    .screen = .{ .width = 1, .height = 1 },
+    .cell = .{ .width = 1, .height = 1 },
+    .padding = .{},
+},
 
 last: [128]u8 = undefined,
 last_len: usize = 0,
