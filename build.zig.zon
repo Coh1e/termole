@@ -1,7 +1,7 @@
 .{
     .name = .termole,
     .fingerprint = 0x203714bf0ae2661b,
-    .version = "0.2.8",
+    .version = "0.2.9",
     .dependencies = .{
         .ghostty = .{
             .url = "https://github.com/ghostty-org/ghostty/archive/refs/tags/vt-1.0.1.tar.gz",
@@ -13,6 +13,7 @@
         "build.zig.zon",
         "src",
         "tests",
+        "examples/tui",
         "scripts/prepare-quickjs.zig",
         "third_party/libghostty-vt",
         "third_party/foot",

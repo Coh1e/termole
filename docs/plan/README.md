@@ -2,6 +2,18 @@
 
 在 Windows 10 1809 及以上 x64 系统上用 Zig 实现 foot 可迁移功能与 [设计索引](../design/README.md) 所列能力的超集。用户可以独立运行 Shell 和 TUI，也可以从桌面工作流使用 `--pipe` 启动交互程序，通过标准流交换数据并取得退出状态。
 
+## 自包含 QuickJS TUI
+
+- [x] 独立 QuickJS 终端程序、ANSI、键鼠与调整大小。hello 实拍中文、彩色文本和 48×10 重排，正常直接启动无子进程。
+- [x] 无边框、管道、退出码与真实 Shell 回传。CMD 收到 yes/0，Windows PowerShell 收到 no/1，取消 130。跨块中文与 54 KB 输出、stderr 和延时退出已验证。
+- [x] 先接入可选粘贴脚本。原生及脚本桌面验收通过，包括实际 Clink、CMD、双版本 PowerShell、括号模式、长行、200 行翻页、窄窗、父子窗关闭、焦点、输出隔离、错误拒绝和缺失或语法错误回退。
+- [x] 接入 url、launcher、command、clipboard 和 primary。六场景通过宿主确认入口验证类型、净化文本、空授权预览、显式退出与异常拒绝。ReleaseSafe 完整默认回归 110/110 步，更新用法断言后复跑 245/245 项，其余复用缓存。独立 test-tui、test-tui-paste、test-shell-paste 各 53/53 步通过。独立执行测试从临时目录运行单 EXE，规避缓存目录运行时创建 PID 文件失败。桌面焦点受限时检查命中窗口再点击并恢复指针。
+
+## 确认框视觉优化
+
+- [x] 居中确认框按标题、分页提示和最长行的显示宽度布局，保留 76 列上限。使用主题色绘制完整边框、分层背景与等宽按钮。简短授权仍使用单行底栏。
+- [x] ReleaseSafe 渲染与输入专项 105/105，真实桌面 test-shell-paste 53/53 步通过。深浅主题截图核对中文和边框，短例 37 列，200 行预览翻页像素变化。另用桌面鼠标实点 PowerShell 的 No 和 Yes，首次因 Clink 失焦停止，重跑通过。
+
 ## 多行粘贴确认
 
 - [x] v0.2.7 的 CMD 用 `prompt $e[?2004hPasteReady$G` 复现直接粘贴。现于规范化前检查原文 CR/LF，批准后保留 DECSET 2004 编码。ReleaseSafe 下 `test-vt test-input single` 64/64 步、290/290 测试通过。

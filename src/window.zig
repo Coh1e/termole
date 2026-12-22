@@ -2457,36 +2457,71 @@ const Renderer = struct {
         self.drawLabel(mask, text, self.faceFor(text, 0), colors[0], colors[1], self.promptRect(rect));
     }
 
+    fn promptShade(bg: grid.Rgb, fg: grid.Rgb, percent: u16) grid.Rgb {
+        var result: grid.Rgb = undefined;
+        inline for (.{ "r", "g", "b" }) |field| {
+            @field(result, field) = @intCast((@as(u16, @field(bg, field)) * (100 - percent) + @as(u16, @field(fg, field)) * percent + 50) / 100);
+        }
+        return result;
+    }
+
     fn drawPrompt(self: *Renderer, prompt: *Confirmation.Prompt, view: *const grid.Grid, theme: *const Config.Colors, mask: ?*?GammaInk) void {
         const rt = self.target;
         const brush: [*c]c.ID2D1Brush = @ptrCast(self.brush);
         const box = prompt.box;
-        const header = theme.indicator_colors orelse [2]grid.Rgb{ view.indicator_fg, view.indicator_bg };
-        const body = [2]grid.Rgb{ view.foreground, view.background };
+        const accent = theme.indicator_colors orelse [2]grid.Rgb{ view.indicator_fg, view.indicator_bg };
+        const fg = view.foreground;
+        const bg = view.background;
+        const panel = promptShade(bg, fg, 10);
+        const header = if (prompt.bar) accent else [2]grid.Rgb{ fg, panel };
+        const body = [2]grid.Rgb{ fg, promptShade(bg, fg, 4) };
         const highlight = theme.search_match orelse view.search_match;
+        const inactive = [2]grid.Rgb{ fg, promptShade(bg, fg, 20) };
+        const bounds = self.promptRect(box);
         self.tint(header[1]);
-        rt.*.lpVtbl.*.FillRectangle.?(rt, &self.promptRect(box), brush);
+        rt.*.lpVtbl.*.FillRectangle.?(rt, &bounds, brush);
         const title = prompt.kind.title();
-        const span = if (prompt.bar) box.w - 18 else box.w - 2;
+        const span = if (prompt.bar) box.w - 18 else box.w - 2 * prompt.inset;
+        const left = box.x + prompt.inset;
+        const top = box.y + prompt.padding;
         for (0..prompt.header_rows) |i| {
-            self.promptLabel(mask, title[i * span .. @min(title.len, (i + 1) * span)], .{ .x = box.x + 1, .y = box.y + i, .w = span, .h = 1 }, header);
+            const line = title[i * span .. @min(title.len, (i + 1) * span)];
+            const rect = self.promptRect(.{ .x = left, .y = top + i, .w = span, .h = 1 });
+            self.drawLabel(mask, line, self.faceFor(line, 1), header[0], header[1], rect);
         }
         if (prompt.visible != 0) {
+            const y = top + prompt.header_rows + prompt.padding;
             self.tint(body[1]);
-            rt.*.lpVtbl.*.FillRectangle.?(rt, &self.promptRect(.{ .x = box.x, .y = box.y + prompt.header_rows, .w = box.w, .h = prompt.visible }), brush);
+            rt.*.lpVtbl.*.FillRectangle.?(rt, &self.promptRect(.{ .x = left - 1, .y = y, .w = span + 2, .h = prompt.visible }), brush);
             for (prompt.lines.items[prompt.offset..][0..prompt.visible], 0..) |line, i| {
-                self.promptLabel(mask, line, .{ .x = box.x + 1, .y = box.y + prompt.header_rows + i, .w = box.w - 2, .h = 1 }, body);
+                self.promptLabel(mask, line, .{ .x = left, .y = y + i, .w = span, .h = 1 }, body);
             }
-            if (prompt.lines.items.len > prompt.visible and box.w >= title.len + 14)
-                self.promptLabel(mask, wide("PgUp/PgDn"), .{ .x = box.x + box.w - 11, .y = box.y, .w = 10, .h = 1 }, header);
+            if (prompt.lines.items.len > prompt.visible and span >= title.len + 11)
+                self.promptLabel(mask, wide("PgUp/PgDn"), .{ .x = left + span - 9, .y = top, .w = 9, .h = 1 }, header);
         }
         for (prompt.buttons, 0..) |button, i| {
             const selected = prompt.selected == (i == 1);
-            const pair = if (selected) highlight else body;
+            const pair = if (selected) highlight else inactive;
             self.tint(pair[1]);
             rt.*.lpVtbl.*.FillRectangle.?(rt, &self.promptRect(button), brush);
             const word: []const u16 = if (button.w < 5) (if (i == 0) wide("No") else wide("Yes")) else if (i == 0) (if (selected) wide("[No]") else wide("No")) else (if (selected) wide("[Yes]") else wide("Yes"));
-            self.promptLabel(mask, word, .{ .x = button.x + (button.w -| word.len) / 2, .y = button.y, .w = button.w, .h = 1 }, pair);
+            // An even number of glyphs needs a half-cell inset in a seven-cell button.
+            var label = self.promptRect(button);
+            const width: f32 = @floatFromInt((button.w -| word.len) * self.metrics.width);
+            label.left += @floor(width / 2);
+            self.drawLabel(mask, word, self.faceFor(word, @intFromBool(selected)), pair[0], pair[1], label);
+        }
+        if (!prompt.bar) {
+            // Keep the stroke inside the grid footprint even on compact layouts.
+            self.tint(promptShade(accent[1], fg, 35));
+            const stroke: f32 = @floatFromInt(@max(1, self.metrics.height / 16));
+            const d = stroke / 2;
+            rt.*.lpVtbl.*.DrawRectangle.?(rt, &.{
+                .left = bounds.left + d,
+                .top = bounds.top + d,
+                .right = bounds.right - d,
+                .bottom = bounds.bottom - d,
+            }, brush, stroke, null);
         }
     }
 
@@ -6611,6 +6646,7 @@ const Window = struct {
     renderer: Renderer,
     view: grid.Grid = .{},
     hwnd: c.HWND = null,
+    parent: ?*Window = null,
     task: ?*Session = null,
     owners: Session.Owners = .{},
     prompt: ?*Confirmation.Prompt = null,
@@ -7518,12 +7554,47 @@ const Window = struct {
         self.confirmation = .cancelled;
     }
 
+    // Null means the program never started. Only then may the native UI take over.
+    fn scriptedConfirmation(self: *Window, a: std.mem.Allocator, path: []const u8, kind: Confirmation.Kind, detail: []const u16) !?bool {
+        if (self.script_busy or self.staged != null or self.parent != null) return false;
+        const text = try std.unicode.utf16LeToUtf8Alloc(a, detail);
+        const payload = try std.json.Stringify.valueAlloc(a, .{
+            .type = if (kind == .link) @as([]const u8, "url") else @tagName(kind),
+            .title = try std.unicode.utf16LeToUtf8Alloc(a, kind.title()),
+            .preview = text,
+            .lines = if (text.len == 0) @as(usize, 0) else 1 + std.mem.count(u8, text, "\n"),
+            .bytes = text.len,
+        }, .{});
+        var dialog = Dialog{ .owner = self, .payload = payload };
+        const source = Config.Source{ .io = self.source.io, .path = null, .tui_path = path, .borderless = true, .client_environment = self.source.client_environment };
+        self.confirmation = .pending;
+        defer self.confirmation = .idle;
+        // The owned window borrows the theme and font configuration. Prevent
+        // replacing its arena until the nested message loop has unwound.
+        self.script_busy = true;
+        defer self.script_busy = false;
+        self.restorePointer();
+        const code = runWindow(source, null, null, null, &dialog) catch |err| {
+            self.reportFailure("TUI confirmation", err);
+            if (dialog.started or self.confirmation != .pending or self.sessionExpired()) return false;
+            return null;
+        };
+        return code == 0 and self.confirmation == .pending and !self.sessionExpired();
+    }
+
     fn confirm(self: *Window, kind: Confirmation.Kind, detail: []const u16) bool {
         if (self.confirmation != .idle or self.sessionExpired()) return false;
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         var prompt = Confirmation.Prompt{ .kind = kind, .detail = Confirmation.preview(arena.allocator(), detail) catch return false };
         defer prompt.deinit();
+        const configured = switch (kind) {
+            .link => self.settings.tui.url,
+            inline else => |k| @field(self.settings.tui, @tagName(k)),
+        };
+        if (configured) |path| {
+            if (self.scriptedConfirmation(arena.allocator(), path, kind, prompt.detail) catch return false) |approved| return approved;
+        }
         self.prompt = &prompt;
         self.confirmation = .pending;
         defer {
@@ -8627,7 +8698,10 @@ const Window = struct {
     }
 
     fn focus(self: *Window, gained: bool) !void {
-        if (!gained) {
+        // An owned prompt takes focus within the same modal operation. The
+        // owner still disables OSC 52 until it actually regains focus.
+        const internal = if (active) |child| child.parent == self else false;
+        if (!gained and !internal) {
             self.clipboard_reset +%= 1;
             if (self.clipboard_prompt) self.cancelModal();
         }
@@ -10956,7 +11030,19 @@ test "touch retains fractional cells and locks scrolling or dragging across time
 }
 
 fn procedure(hwnd: c.HWND, msg: c.UINT, w: c.WPARAM, l: c.LPARAM) callconv(.c) c.LRESULT {
-    const state = active orelse return c.DefWindowProcW(hwnd, msg, w, l);
+    const current = active orelse return c.DefWindowProcW(hwnd, msg, w, l);
+    const state = if (current.hwnd == hwnd) current else if (current.parent) |parent| blk: {
+        if (parent.hwnd != hwnd) return c.DefWindowProcW(hwnd, msg, w, l);
+        break :blk parent;
+    } else return c.DefWindowProcW(hwnd, msg, w, l);
+    if (current.parent == state) switch (msg) {
+        c.WM_KEYDOWN, c.WM_KEYUP, c.WM_CHAR, c.WM_SYSCHAR, c.WM_SYSKEYDOWN, c.WM_SYSKEYUP, c.WM_PASTE, c.WM_APPCOMMAND, c.WM_IME_CHAR, c.WM_UNICHAR, c.WM_MOUSEWHEEL, c.WM_MOUSEHWHEEL, c.WM_LBUTTONDOWN, c.WM_LBUTTONUP, c.WM_RBUTTONDOWN, c.WM_RBUTTONUP, c.WM_MBUTTONDOWN, c.WM_MBUTTONUP, c.WM_MOUSEMOVE => return 0,
+        reload_message => {
+            state.cancelModal();
+            return 0;
+        },
+        else => {},
+    };
     if (state.promptInput(msg, w, l)) return 0;
     if (state.pressed_caption) |pressed| switch (msg) {
         c.WM_CANCELMODE, c.WM_CAPTURECHANGED => state.pressed_caption = null,
@@ -11123,7 +11209,12 @@ fn procedure(hwnd: c.HWND, msg: c.UINT, w: c.WPARAM, l: c.LPARAM) callconv(.c) c
             state.cancelModal();
         },
         c.WM_SETFOCUS, c.WM_KILLFOCUS => {
-            if (msg == c.WM_KILLFOCUS) state.composing = false;
+            if (msg == c.WM_KILLFOCUS) {
+                state.composing = false;
+                if (state.parent) |owner| {
+                    if (owner.clipboard_prompt and w != @intFromPtr(owner.hwnd)) owner.cancelModal();
+                }
+            }
             _ = c.InvalidateRect(hwnd, null, 0);
             state.high = null;
             state.focus(msg == c.WM_SETFOCUS) catch |err| state.logError("{s}", .{@errorName(err)});
@@ -11317,7 +11408,123 @@ pub fn register() !void {
     if (c.RegisterClassW(&class) == 0) return error.RegisterClass;
 }
 
+const Tui = @import("tui.zig");
+const Dialog = struct { owner: *Window, payload: []const u8, started: bool = false };
+
+fn tuiDraw(data: *anyopaque, bytes: []const u8) void {
+    const state: *Window = @ptrCast(@alignCast(data));
+    state.write(bytes);
+}
+
+fn tuiMouse(program: *Tui, state: *Window, msg: c.MSG) !void {
+    const m = state.renderer.metrics;
+    const bits: usize = @bitCast(msg.lParam);
+    var p = c.POINT{ .x = @as(i16, @bitCast(@as(u16, @truncate(bits)))), .y = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16)))) };
+    const kind: []const u8 = switch (msg.message) {
+        c.WM_LBUTTONDOWN, c.WM_LBUTTONDBLCLK => "down",
+        c.WM_LBUTTONUP => "up",
+        c.WM_RBUTTONDOWN => "rightDown",
+        c.WM_RBUTTONUP => "rightUp",
+        c.WM_MOUSEWHEEL => blk: {
+            _ = c.ScreenToClient(state.hwnd, &p);
+            break :blk if (@as(i16, @bitCast(@as(u16, @truncate(msg.wParam >> 16)))) > 0) "wheelUp" else "wheelDown";
+        },
+        else => "move",
+    };
+    const x = @divFloor(p.x - @as(i32, @intCast(m.left)), @as(i32, @intCast(m.width)));
+    const y = @divFloor(p.y - @as(i32, @intCast(m.top)), @as(i32, @intCast(m.height)));
+    var buf: [128]u8 = undefined;
+    const data = try std.fmt.bufPrint(buf[0..127], "{{\"type\":\"{s}\",\"x\":{d},\"y\":{d}}}", .{ kind, x, y });
+    buf[data.len] = 0;
+    try program.emit(.mouse, data);
+}
+
+fn runTui(state: *Window, path: []const u8, streams: ?@import("session").PipeStreams, dialog: ?*Dialog) !u32 {
+    const owner = if (dialog) |d| d.owner else null;
+    var program = Tui{ .runtime = if (owner) |o| o.scriptRuntime() else state.scriptRuntime(), .host = state, .draw = tuiDraw, .cols = state.grid_cols, .rows = state.grid_rows, .streams = streams, .request = if (dialog) |d| d.payload else null };
+    defer program.deinit();
+    if (dialog) |d| program.started = &d.started;
+    try program.start(state.source, &state.settings, path);
+    if (dialog != null) _ = try program.step();
+
+    if (program.code) |code| {
+        if (try program.drained()) return code;
+    }
+    // Only public programs participate in the host's session registry.
+    var entry = script.Entry{ .data = state, .pipe = streams != null, .info = Window.snapshotInfo, .text = Window.snapshotText, .post = Window.postCommand };
+    if (owner == null) try state.scriptRuntime().attach(&entry);
+    defer if (owner == null) state.disconnect(&entry);
+    const previous = active;
+    active = state;
+    defer active = previous;
+    if (owner) |o| {
+        _ = c.EnableWindow(o.hwnd, 0);
+    }
+    defer if (owner) |o| {
+        _ = c.EnableWindow(o.hwnd, 1);
+        if (!o.sessionExpired() and c.GetForegroundWindow() == state.hwnd) {
+            _ = c.SetForegroundWindow(o.hwnd);
+            _ = c.SetFocus(o.hwnd);
+        }
+    };
+    _ = c.ShowWindow(state.hwnd, c.SW_SHOW);
+    if (owner != null) {
+        _ = c.SetForegroundWindow(state.hwnd);
+        _ = c.SetFocus(state.hwnd);
+    }
+    while (!state.sessionExpired()) {
+        if (owner) |o| if (o.sessionExpired() or o.confirmation != .pending) return 130;
+        if (program.code) |code| {
+            if (try program.drained()) return code;
+        }
+        if (program.cols != state.grid_cols or program.rows != state.grid_rows) {
+            program.cols = state.grid_cols;
+            program.rows = state.grid_rows;
+            try program.emit(.resize, "");
+        }
+        state.discardAbandonedReload();
+        state.pollNotice();
+        if (state.staged == null and state.settings.context.waitMillis() == 0) try state.tick();
+        const wait = @min(try program.step(), if (state.staged == null) state.settings.context.waitMillis() else c.INFINITE);
+        if (program.code != null and try program.drained()) return program.code.?;
+        var handles = [_]c.HANDLE{ state.batch.timer, if (owner) |o| o.batch.timer else null };
+        const n: u32 = if (owner == null) 1 else 2;
+        const result = c.MsgWaitForMultipleObjectsEx(n, &handles, wait, c.QS_ALLINPUT, c.MWMO_INPUTAVAILABLE);
+        if (result == c.WAIT_FAILED) return error.WaitFailed;
+        if (result == 0) state.flushOutput();
+        if (result == 1 and owner != null) owner.?.flushOutput();
+        var msg: c.MSG = undefined;
+        if (c.PeekMessageW(&msg, null, 0, 0, c.PM_REMOVE) == 0) continue;
+        if (msg.message == c.WM_QUIT) {
+            if (owner != null) c.PostQuitMessage(@truncate(@as(isize, @bitCast(msg.wParam))));
+            return 130;
+        }
+        if (msg.hwnd == state.hwnd) switch (msg.message) {
+            c.WM_KEYDOWN => {
+                if (!try program.key(msg.wParam)) _ = c.TranslateMessage(&msg);
+                continue;
+            },
+            c.WM_CHAR => {
+                try program.character(@truncate(msg.wParam));
+                continue;
+            },
+            c.WM_KEYUP => continue,
+            c.WM_MOUSEMOVE, c.WM_LBUTTONDOWN, c.WM_LBUTTONDBLCLK, c.WM_LBUTTONUP, c.WM_RBUTTONDOWN, c.WM_RBUTTONUP, c.WM_MOUSEWHEEL => {
+                try tuiMouse(&program, state, msg);
+                continue;
+            },
+            else => {},
+        };
+        _ = c.TranslateMessage(&msg);
+        _ = c.DispatchMessageW(&msg);
+    }
+    return 130;
+}
+
 pub fn run(source: Config.Source, command: ?[]const u8, connection: ?@import("session").PipeConnection, peer: ?Peer) !u32 {
+    return runWindow(source, command, connection, peer, null);
+}
+fn runWindow(source: Config.Source, command: ?[]const u8, connection: ?@import("session").PipeConnection, peer: ?Peer, dialog: ?*Dialog) !u32 {
     const caller = if (connection) |p| p.caller else null;
     const streams = if (connection) |p| p.streams else null;
     var client = if (peer) |p| p.process else null;
@@ -11335,7 +11542,17 @@ pub fn run(source: Config.Source, command: ?[]const u8, connection: ?@import("se
     state.pipes.client_environment = source.client_environment;
     state.owners = owners;
     defer if (state.peer == null) state.runtime.deinit();
-    state.settings = try source.load(state.storage.allocator(), state.scriptRuntime());
+    if (dialog) |d| {
+        state.parent = d.owner;
+        state.settings = d.owner.settings;
+        state.settings.context = .{};
+        state.settings.decorations = .none;
+        state.settings.border_width = 0;
+        state.settings.initial_mode = .windowed;
+        state.settings.initial_size = .{ .unit = .chars, .width = @min(72, @max(20, d.owner.grid_cols)), .height = @min(14, @max(5, d.owner.grid_rows)) };
+        state.settings.osc52 = .disabled;
+        state.settings.tui = .{};
+    } else state.settings = try source.load(state.storage.allocator(), state.scriptRuntime());
     defer state.settings.context.deinit();
     try owners.check();
     try state.terminal.configureHistory(state.settings.scrollback_lines);
@@ -11379,7 +11596,17 @@ pub fn run(source: Config.Source, command: ?[]const u8, connection: ?@import("se
     const maximized = state.settings.initial_mode == .maximized;
     const style = frameStyle(&state.settings, maximized) | (if (maximized) @as(u32, c.WS_MAXIMIZE) else 0);
     const rect = try initial.framedRect(launch_size, frameStyle(&state.settings, false));
-    state.hwnd = c.CreateWindowExW(0, name, title, style, c.CW_USEDEFAULT, c.CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top, null, null, instance, null);
+    var xpos: i32 = c.CW_USEDEFAULT;
+    var ypos: i32 = c.CW_USEDEFAULT;
+    if (state.settings.decorations == .none) {
+        var area: c.RECT = undefined;
+        if (state.parent) |o| {
+            if (c.GetWindowRect(o.hwnd, &area) == 0) return error.WindowGeometry;
+        } else if (c.SystemParametersInfoW(c.SPI_GETWORKAREA, 0, &area, 0) == 0) return error.WindowGeometry;
+        xpos = area.left + @divTrunc(area.right - area.left - (rect.right - rect.left), 2);
+        ypos = area.top + @divTrunc(area.bottom - area.top - (rect.bottom - rect.top), 2);
+    }
+    state.hwnd = c.CreateWindowExW(if (dialog != null) c.WS_EX_TOOLWINDOW else 0, name, title, style, xpos, ypos, rect.right - rect.left, rect.bottom - rect.top, if (state.parent) |o| o.hwnd else null, null, instance, null);
     if (state.hwnd == null) return error.CreateWindow;
     defer _ = c.DestroyWindow(state.hwnd);
     defer if (state.detached_ime != null) {
@@ -11423,6 +11650,11 @@ pub fn run(source: Config.Source, command: ?[]const u8, connection: ?@import("se
     };
     try owners.check();
     try state.settings.context.emit(.{ .kind = .ready, .cols = size.cols, .rows = size.rows });
+    if (source.tui_path) |path| {
+        state.grid_cols = size.cols;
+        state.grid_rows = size.rows;
+        return runTui(&state, path, streams, dialog);
+    }
     var task = try Session.launchWithLogin(allocator, command orelse state.settings.shell, size.cols, size.rows, &state, streams, state.settings.working_directory, .{ .base = source.client_environment, .overrides = state.settings.environment }, state.settings.login_shell, owners);
     defer if (state.task != null) task.close();
     state.task = &task;
@@ -11538,7 +11770,7 @@ test "offscreen Direct2D confirmation prompts use the grid without changing term
         defer p.deinit();
         try p.layout(56, 12);
         try std.testing.expectEqual(!preview, p.bar);
-        try std.testing.expectEqual(@as(usize, if (preview) 4 else 11), p.box.y);
+        try std.testing.expectEqual(@as(usize, if (preview) 2 else 11), p.box.y);
         try r.draw(hwnd, cells, &view, null, &cfg, .{ .prompt = &p }, false);
         const frame = try readWarpFrame(&r);
         defer std.testing.allocator.free(frame.pixels);
@@ -11546,11 +11778,22 @@ test "offscreen Direct2D confirmation prompts use the grid without changing term
         const left = m.left + p.box.x * m.width;
         const header = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, left, top);
         try std.testing.expect(header.g > header.r and header.g > header.b);
+        if (preview) {
+            try std.testing.expectEqual(p.kind.title().len + 4, p.box.w);
+            const right = left + p.box.w * m.width - 1;
+            const bottom = top + p.box.h * m.height - 1;
+            for ([_]usize{ top, (top + bottom) / 2, bottom }) |y| {
+                for ([_]usize{ left, right }) |x| {
+                    try std.testing.expectEqual(header, readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, x, y));
+                }
+            }
+        }
         const no = p.buttons[0];
         const choice = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, m.left + no.x * m.width, m.top + no.y * m.height);
         try std.testing.expect(choice.r > choice.g and choice.r > choice.b);
         var ink: usize = 0;
-        for (top..top + m.height) |y| for (left + m.width..left + 10 * m.width) |x| {
+        const title_top = top + p.padding * m.height;
+        for (title_top..title_top + m.height) |y| for (left + m.width..left + 10 * m.width) |x| {
             const px = readFrameRgb(frame.pixels.ptr, frame.pitch, r.surface_format, x, y);
             if (px.r > 80 and px.b > 80) ink += 1;
         };
@@ -11606,6 +11849,78 @@ test "clipboard application commands and preview confirmations capture keyboard 
             try std.testing.expectEqual(i == 1, p.result.?);
         }
     }
+}
+
+test "clipboard application commands delegate sanitized confirmations to independent TUI contexts" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer store.deinit();
+    const a = store.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "test.toml", .data =
+        \\[tui]
+        \\paste='decision.js'
+        \\url='decision.js'
+        \\launcher='decision.js'
+        \\command='decision.js'
+        \\clipboard='decision.js'
+        \\primary='decision.js'
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "test.toml", a);
+    try register();
+    defer _ = c.UnregisterClassW(window_class, c.GetModuleHandleW(null));
+    const hwnd = c.CreateWindowExW(c.WS_EX_TOOLWINDOW, window_class, wide("TUI owner"), c.WS_POPUP, 0, 0, 640, 360, null, null, c.GetModuleHandleW(null), null) orelse return error.CreateWindow;
+    defer _ = c.DestroyWindow(hwnd);
+    var state = Window{
+        .hwnd = hwnd,
+        .source = .{ .io = io, .path = path },
+        .storage = std.heap.ArenaAllocator.init(allocator),
+        .terminal = try Terminal.init(40, 10),
+        .renderer = undefined,
+        .settings = .{},
+    };
+    defer state.storage.deinit();
+    defer state.terminal.deinit();
+    defer state.runtime.deinit();
+    state.settings = try state.source.load(a, &state.runtime);
+    defer state.settings.context.deinit();
+    for ([_]Confirmation.Kind{ .paste, .link, .launcher, .command, .clipboard, .primary }) |kind| {
+        const name = if (kind == .link) "url" else @tagName(kind);
+        const empty = kind == .clipboard or kind == .primary;
+        const code = try std.fmt.allocPrint(a,
+            \\let data="";
+            \\stdin.onData(s=>data+=s);
+            \\stdin.onEnd(()=>{{
+            \\ const r=JSON.parse(data);
+            \\ const text={s};
+            \\ if (r.type!=="{s}" || r.preview!==text || typeof termole!=="undefined") exit(1);
+            \\ exit(0);
+            \\}});
+        , .{ if (empty) "\"\"" else "\"␛[31m中\\nB␇\"", name });
+        try tmp.dir.writeFile(io, .{ .sub_path = "decision.js", .data = code });
+        try std.testing.expect(state.confirm(kind, if (empty) &.{} else wide("\x1b[31m中\r\nB\x07")));
+        try std.testing.expect(state.confirmation == .idle and !state.script_busy);
+    }
+    for ([_][]const u8{ "exit(1)", "exit(130)", "exit(2)", "stdout.write('yes')", "exit(0);throw Error('reject')" }) |code| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "decision.js", .data = code });
+        try std.testing.expect(!state.confirm(.paste, wide("x\ny")));
+    }
+}
+
+test "clipboard application commands size prompts by the widest display line" {
+    var p = Confirmation.Prompt{ .kind = .link, .detail = wide("short\n中文中文中文中文中文") };
+    defer p.deinit();
+    try p.layout(120, 30);
+    try std.testing.expectEqual(24, p.box.w);
+    try std.testing.expectEqual(2, p.visible);
+    try p.layout(16, 5);
+    try std.testing.expectEqual(16, p.box.w);
+    try std.testing.expectEqual(3, p.visible);
+    try std.testing.expectEqual(0, p.padding);
+    try p.layout(120, 30);
+    try std.testing.expectEqual(24, p.box.w);
+    try std.testing.expectEqual(2, p.visible);
 }
 
 test "clipboard application commands show safe preview controls and wrap narrow grids" {

@@ -52,19 +52,19 @@ extern "kernel32" fn GetTickCount64() u64;
 // module loader, deadline or rejection tracker.
 extern fn termole_realm_job(rt: *js.JSRuntime, ctx: *js.JSContext, discard: c_int) c_int;
 
-fn discardJobs(ctx: *js.JSContext) void {
+pub fn discardJobs(ctx: *js.JSContext) void {
     const rt = js.JS_GetRuntime(ctx).?;
     while (termole_realm_job(rt, ctx, 1) > 0) {}
 }
 
 // QuickJS reports rejections immediately, including ones that a later job
 // handles. Retain the promises until this turn's microtasks have drained.
-const Rejections = struct {
+pub const Rejections = struct {
     owner: *js.JSContext,
     pending: std.array_hash_map.Auto(*anyopaque, js.JSValue) = .empty,
     exhausted: bool = false,
 
-    fn track(context: ?*js.JSContext, promise: js.JSValue, _: js.JSValue, handled: c_int, data: ?*anyopaque) callconv(.c) void {
+    pub fn track(context: ?*js.JSContext, promise: js.JSValue, _: js.JSValue, handled: c_int, data: ?*anyopaque) callconv(.c) void {
         const self: *Rejections = @ptrCast(@alignCast(data.?));
         // A rejection belongs only to the context that produced it.
         if (context != self.owner) return;
@@ -82,12 +82,12 @@ const Rejections = struct {
         if (!slot.found_existing) slot.value_ptr.* = js.JS_DupValue(ctx, promise);
     }
 
-    fn check(self: *Rejections, ctx: *js.JSContext) !void {
+    pub fn check(self: *Rejections, ctx: *js.JSContext) !void {
         if (self.exhausted) return error.OutOfMemory;
         if (self.pending.count() != 0) return rejected(ctx, self.pending.values()[0]);
     }
 
-    fn finish(self: *Rejections, rt: *js.JSRuntime) void {
+    pub fn finish(self: *Rejections, rt: *js.JSRuntime) void {
         js.JS_SetHostPromiseRejectionTracker(rt, null, null);
         for (self.pending.values()) |value| js.JS_FreeValueRT(rt, value);
         self.pending.deinit(std.heap.page_allocator);
@@ -132,7 +132,7 @@ pub const Runtime = struct {
     // can synchronously enqueue an event on the current thread.
     threadlocal var owner: ?*Runtime = null;
 
-    fn enter(self: *Runtime) bool {
+    pub fn enter(self: *Runtime) bool {
         if (owner == self) return false;
         std.debug.assert(owner == null);
         win.AcquireSRWLockExclusive(&self.lock);
@@ -141,7 +141,7 @@ pub const Runtime = struct {
         return true;
     }
 
-    fn leave(self: *Runtime, acquired: bool) void {
+    pub fn leave(self: *Runtime, acquired: bool) void {
         if (!acquired) return;
         owner = null;
         win.ReleaseSRWLockExclusive(&self.lock);
@@ -164,7 +164,7 @@ pub const Runtime = struct {
         return GetTickCount64() -% start >= 2000;
     }
 
-    fn interrupt(_: ?*js.JSRuntime, data: ?*anyopaque) callconv(.c) c_int {
+    pub fn interrupt(_: ?*js.JSRuntime, data: ?*anyopaque) callconv(.c) c_int {
         const start: *const u64 = @ptrCast(@alignCast(data.?));
         return @intFromBool(expired(start.*));
     }
@@ -266,7 +266,7 @@ pub const Runtime = struct {
         return .{ .ptr = ctx, .callbacks = timers, .runtime = self };
     }
 
-    fn drainJobs(rt: *js.JSRuntime, ctx: *js.JSContext, start: u64) !void {
+    pub fn drainJobs(rt: *js.JSRuntime, ctx: *js.JSContext, start: u64) !void {
         // The synchronous callback may already have exhausted this turn.
         // Check before the first job as well as between successive jobs.
         while (!expired(start)) {
@@ -1729,7 +1729,7 @@ fn rejected(ctx: *js.JSContext, promise: js.JSValue) error{ScriptEvaluation} {
     return captureFailure(ctx, js.JS_PromiseResult(ctx, promise));
 }
 
-fn exception(ctx: *js.JSContext) error{ScriptEvaluation} {
+pub fn exception(ctx: *js.JSContext) error{ScriptEvaluation} {
     return captureFailure(ctx, js.JS_GetException(ctx));
 }
 

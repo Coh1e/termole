@@ -384,6 +384,18 @@ pub fn build(b: *std.Build) void {
     paste.addArg("-Exe");
     paste.addArtifactArg(app);
     paste.has_side_effects = true;
+    const tui = b.addSystemCommand(&.{ "pwsh", "-NoProfile", "-STA", "-File" });
+    tui.addFileArg(b.path("tests/tui.ps1"));
+    tui.addArg("-Exe");
+    tui.addArtifactArg(app);
+    tui.has_side_effects = true;
+    b.step("test-tui", "Verify QuickJS programs and CMD/PowerShell results").dependOn(&tui.step);
+    const dialogs = b.addSystemCommand(&.{ "pwsh", "-NoProfile", "-STA", "-File" });
+    dialogs.addFileArg(b.path("tests/shell-paste.ps1"));
+    dialogs.addArgs(&.{ "-Scripted", "-Exe" });
+    dialogs.addArtifactArg(app);
+    dialogs.has_side_effects = true;
+    b.step("test-tui-paste", "Verify owned TUI windows on the active desktop").dependOn(&dialogs.step);
     b.step("test-shell-paste", "Check interactive paste prompts in CMD, Clink and PowerShell").dependOn(&paste.step);
     test_step.dependOn(&hosted_check.step);
     test_step.dependOn(&hosted_io.step);
@@ -686,7 +698,7 @@ pub fn build(b: *std.Build) void {
     invalid.addArgs(&.{ "--pipe", "--" });
     invalid.expectExitCode(2);
     invalid.expectStdOutEqual("");
-    invalid.expectStdErrEqual("termole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H | --pipe [--stderr]] [[-- | -e] PROGRAM [ARG ...]]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (without --pipe)    -e PROGRAM [ARG ...]\n");
+    invalid.expectStdErrEqual("termole [--borderless] [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H | --pipe [--stderr]] [[-- | -e] PROGRAM [ARG ...]]\ntermole [OPTIONS] [--pipe [--stderr]] [--borderless] --js FILE [-- ARGS...]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (without --pipe)    -e PROGRAM [ARG ...]\n");
     test_step.dependOn(&invalid.step);
 
     const replay = b.addExecutable(.{

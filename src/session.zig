@@ -182,7 +182,7 @@ pub const InputWriter = struct {
     diagnostics: bool,
     diagnostic_bytes: std.atomic.Value(usize) = .init(0),
 
-    fn start(pipe: H) !*InputWriter {
+    pub fn start(pipe: H) !*InputWriter {
         return startWriter(pipe, false);
     }
 
@@ -271,7 +271,14 @@ pub const InputWriter = struct {
         self.destroy();
     }
 
-    fn destroy(self: *InputWriter) void {
+    pub fn drained(self: *InputWriter) !bool {
+        AcquireSRWLockExclusive(&self.lock);
+        defer ReleaseSRWLockExclusive(&self.lock);
+        if (self.stopped and self.outstanding != 0) return error.WriteFailed;
+        return self.outstanding == 0;
+    }
+
+    pub fn destroy(self: *InputWriter) void {
         self.stop();
         _ = SetEvent(self.wake);
         // Cancellation can race the start of a synchronous write.

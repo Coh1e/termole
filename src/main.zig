@@ -64,7 +64,7 @@ fn openCaller() !H {
     return caller;
 }
 
-const usage = "termole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H | --pipe [--stderr]] [[-- | -e] PROGRAM [ARG ...]]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (without --pipe)    -e PROGRAM [ARG ...]\n";
+const usage = "termole [--borderless] [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H | --pipe [--stderr]] [[-- | -e] PROGRAM [ARG ...]]\ntermole [OPTIONS] [--pipe [--stderr]] [--borderless] --js FILE [-- ARGS...]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (without --pipe)    -e PROGRAM [ARG ...]\n";
 
 // Save the UTF-16 offset before decoding each possible option. A positional
 // command must include the executable's original quotes in CreateProcessW.
@@ -145,7 +145,11 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
                 continue :options;
             }
         }
-        if (std.mem.eql(u8, flag, "--pipe")) {
+        if (std.mem.eql(u8, flag, "--js") and source.tui_path == null) {
+            source.tui_path = args.next() orelse return error.Usage;
+        } else if (std.mem.eql(u8, flag, "--borderless") and !source.borderless) {
+            source.borderless = true;
+        } else if (std.mem.eql(u8, flag, "--pipe")) {
             if (piped) return error.Usage;
             piped = true;
         } else if (std.mem.eql(u8, flag, "--stderr")) {
@@ -193,8 +197,18 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         } else break;
         first = nextOption(&args, &option_start);
     }
+    if (source.tui_path != null) {
+        if (check_config or source.hold or source.no_wait) return error.Usage;
+        if (first) |sep| {
+            if (!std.mem.eql(u8, sep, "--")) return error.Usage;
+            var values: std.ArrayList([]const u8) = .empty;
+            while (args.next()) |arg| try values.append(a, arg);
+            source.tui_args = values.items;
+            first = null;
+        }
+    }
     if (redirect and !piped) return error.Usage;
-    if (piped and (check_config or source.hold or source.no_wait or first == null)) return error.Usage;
+    if (piped and (check_config or source.hold or source.no_wait or (first == null and source.tui_path == null))) return error.Usage;
     try overrides.appendSlice(a, dedicated.items);
     source.overrides = overrides.items;
     if (check_config) {
@@ -218,6 +232,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         if (client_environment != (p.environment != null)) return error.InvalidRequest;
         source.client_environment = p.environment;
         if (source.path) |path| source.path = try std.fs.path.resolveAlloc(a, &.{ p.cwd, path });
+        if (source.tui_path) |path| source.tui_path = try std.fs.path.resolveAlloc(a, &.{ p.cwd, path });
         if (source.js_path) |path| source.js_path = try std.fs.path.resolveAlloc(a, &.{ p.cwd, path });
     }
     const mode = first orelse "";
@@ -237,7 +252,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     if (std.mem.eql(u8, mode, "--help") or std.mem.eql(u8, mode, "-h")) {
         if (peer != null) return error.Usage;
         try std.Io.File.stdout().writeStreamingAll(io, "termole --server [--print-pid FILE|1|2]\n-s, --server    -p, --print-pid FILE|1|2\ntermole --client PID [OPTIONS...]\n-E, --client-environment    -N, --no-wait (client without --pipe)\n" ++ usage ++
-            "--pipe    connect caller stdin/stdout (requires PROGRAM)    --stderr    also redirect stderr\n--class ID (alias for --app-id)    -D, --working-directory DIR\n" ++
+            "--pipe    connect caller stdin/stdout (requires PROGRAM or --js)    --stderr    also redirect stderr\n--class ID (alias for --app-id)    -D, --working-directory DIR\n" ++
             "-W, --window-size-chars COLSxROWS    -w, --window-size-pixels WIDTHxHEIGHT\n" ++
             "-m, --maximized    -F, --fullscreen    -L, --login-shell\n" ++
             "-d, --log-level info|warning|error|none    -l, --log-colorize[=never|always|auto]\n" ++

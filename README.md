@@ -6,9 +6,9 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 从 v0.2.2 升级时，请将 `applet -- PROGRAM` 改为 `--pipe -e PROGRAM`。旧子命令已移除。脚本请改用 [termole.run 的管道选项](#从脚本启动管道任务)。
 
-## 下载并运行 v0.2.8
+## 下载并运行 v0.2.9
 
-[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.8/termole.exe)
+[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.9/termole.exe)
 
 只需下载这一个文件，双击即可打开默认 Shell。无需安装或解压。目标系统为 Windows 10 1809 及以上版本（x64），已在 Windows 11 x64 验证，Windows 10 1809 和早期 Windows 11 尚未实机验证。
 
@@ -24,7 +24,7 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 Termole 支持 CMD 和 PowerShell 直接等待进程并接收结果。Windows 11 24H2（内部版本 26100）及以上使用内嵌的[控制台分配策略](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy)，双击只打开 Termole 窗口。仍以 Windows 10 1809 x64 为最低目标，较旧系统双击时可能出现额外控制台。
 
-[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.8) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.8/docs/plan/parity/results.md)
+[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.9) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.9/docs/plan/parity/results.md)
 
 ## 构建和测试 Zig 版
 
@@ -54,7 +54,8 @@ zig build terminfo "-Dtic=C:\Program Files\Git\usr\bin\tic.exe" -p zig-info
 - `zig build test-input` 检查日志自动着色、URL 标签、正则匹配、高精度滚轮的累积和方向切换。键盘测试向窗口处理函数传入固定的修饰键状态和按键消息，由真实 ConPTY 子进程核对收到的字节。完整测试已包含这些用例，请分开运行两个命令，以免窗口争抢焦点。
 - `zig build test-script` 检查 QuickJS 模块、脚本重载、事件、定时器、外部进程和本地 HTTP 请求。
 - `zig build test-render` 用 Direct2D 在内存位图中检查文字压缩、矩形选区、链接下划线和 Sixel 边界，覆盖开启和关闭伽马校正两种设置。该测试不涉及桌面合成和窗口呈现。
-- `zig build test-shell-paste` 在已解锁的桌面验证 CMD、Clink、Windows PowerShell 的 Ctrl+Shift+V、确认框像素、拒绝、同意和长预览翻页。需要 PATH 中有 pwsh 和 clink。单独运行，期间暂停键鼠操作。测试会临时替换系统剪贴板，结束时尝试恢复，建议先保存重要内容。
+- `zig build test-tui` 检查内置 QuickJS、ANSI 窗口、鼠标消息、双向管道、Server 并发与真实 Shell 回传。`zig build test-tui-paste` 在真实桌面验证已配置的脚本弹窗和失败处理。两项均使用 pwsh，需单独运行。后者也需要 Clink，并与下面的粘贴测试使用相同的剪贴板保护。
+- `zig build test-shell-paste` 在已解锁的桌面验证 CMD、Clink、Windows PowerShell 的 Ctrl+Shift+V、确认框像素、拒绝、同意和长预览翻页。需要 PATH 中有 pwsh 和 clink。单独运行，期间暂停键鼠操作。两项粘贴测试在前台激活失败时可能移动鼠标，核对命中窗口后点击测试窗口空白处并恢复指针。测试会临时替换系统剪贴板，结束时尝试恢复，建议先保存重要内容。
 - `zig build test-shell` 在隔离桌面验证交互式 CMD 直接输出、PowerShell 直接赋值与退出码。默认使用系统 findstr，PATH 中有 pwsh 或 fzf 时也覆盖相应程序。在 Windows 11 24H2 及以上还检查无父控制台启动未分配额外控制台。
 - `zig build test-hosted` 在独立的 Windows 桌面上启动真实窗口和子进程，检查 Server 会话隔离、管道任务双向字节流、热重载、Pipe、搜索和脚本控制。确认浮层、系统菜单和键盘移动窗口都在该桌面内操作，不切换用户桌面。此步骤不检查渲染像素。
 - `zig build test-pipe-reload` 启动两个管道任务，连续重载脚本两次，核对任务 ID、二进制输出、写入完成通知、EOF、诊断和退出码。每次执行都会重新启动测试进程。
@@ -216,6 +217,73 @@ Termole 还会回答下列到达 VT 核心的查询。ConPTY 可能自行回答�
 传统单字节报告只覆盖前 223 行和前 223 列，超出范围的事件不发送。传统格式和 urxvt（1015）在释放时使用固定按钮码 3，SGR 保留按钮和修饰键。窗口失去键盘焦点时，发给程序的鼠标报告不包含 Shift、Alt 或 Ctrl 状态。
 
 应用启用终端鼠标跟踪时，点击、移动和滚轮事件按应用请求的模式发送。按住 Shift 可临时使用本地选区和历史回滚。例如，
+
+### 用内置 QuickJS 运行 TUI
+
+从 v0.2.9 起，下载单文件 `termole.exe` 即可运行自己的 TUI 脚本。示例文件随源码提供，EXE 不内嵌业务脚本。请只运行可信脚本。
+
+在仓库根目录打开 CMD，确保新版可执行文件已加入 PATH。
+
+~~~cmd
+termole --js examples\tui\hello.js
+termole --pipe --borderless -W 40x6 --js examples\tui\confirm.js
+echo %errorlevel%
+chcp 65001 >nul
+dir /b | termole --pipe --borderless -W 60x15 --js examples\tui\select.js
+termole --borderless -W 80x24 -e cmd.exe
+~~~
+
+[hello.js](examples/tui/hello.js) 用 ANSI 设置颜色、隐藏光标，调整窗口后重新显示尺寸，Esc 退出。[select.js](examples/tui/select.js) 逐行读取 UTF-8 候选，使用上下键和 Enter 选取一行。CMD 的代码页影响 `dir` 的输出，中文文件名请使用 UTF-8。
+
+PowerShell 可以直接接收 [confirm.js](examples/tui/confirm.js) 的选择结果。默认 No，Tab 或左右键切换，Enter 确认。Yes 返回 `yes` 和退出码 0，No 返回 `no` 和 1，Esc 不输出并返回 130。
+
+~~~powershell
+$result = termole --pipe --borderless -W 40x6 --js examples\tui\confirm.js
+"选择 $result，退出码 $LASTEXITCODE"
+~~~
+
+`--js FILE` 将单个 UTF-8 文件作为终端程序执行，文件上限 1 MiB。它和外部命令、`-e`、`-H`、`-N` 互斥。脚本参数放在 `--` 后，例如 `termole --js menu.js -- one two`。`--script` 仍加载宿主配置扩展，两者使用独立的全局环境。TUI 脚本没有宿主 `termole.*` 接口、Node.js 或 DOM。`--borderless` 也可用于外部程序，Alt+F4 关闭窗口。
+
+| 脚本接口 | 行为 |
+| --- | --- |
+| `tty.write(text)` | 将字符串送到本窗口 VT，支持 ANSI，不写入结果流 |
+| `tty.size()`、`tty.width(text)` | 返回 `{cols, rows}`，或按终端码点宽度累计的列数 |
+| `tty.onKey(fn)` | 回调收到可打印字符或键名，如 Left、Right、Up、Down、Tab、Enter、Escape、PageUp、PageDown、Home、End、Delete、Backspace |
+| `tty.onMouse(fn)` | 回调收到 `{type, x, y}`，网格左上角为 (0, 0)。类型为 down、up、rightDown、rightUp、move、wheelUp、wheelDown |
+| `tty.onResize(fn)` | 尺寸变化后传入新的 `{cols, rows}` |
+| `stdin.onData(fn)`、`stdin.onEnd(fn)` | 顺序接收 UTF-8 文本块及 EOF。块可能只有一行的一部分。没有重定向输入时收到 EOF |
+| `stdout.write(text)`、`stderr.write(text)` | `--pipe` 将 stdout 返回调用方，附加 `--stderr` 才单独返回诊断。未重定向的输出显示在本窗口。不会自动补换行 |
+| `args`、`env` | 参数数组、会话环境快照 |
+| `setTimeout`、`setInterval`、`clearTimeout`、`clearInterval` | 毫秒定时器，最多同时登记 64 个 |
+| `exit(code)` | 提交整数退出码，当前回调仍会运行到结束。建议使用 `return exit(code)`，正常退出前排空已接受的输出 |
+
+每类事件保留最后注册的回调。脚本应尽快交还控制权，单次执行有 2 秒预算。未注册继续交互的回调、输入已结束且没有待处理定时器时，脚本须显式退出。普通窗口关闭返回 130。脚本文件变动在下一次启动时读取。
+
+#### 用脚本接管确认
+
+把 [paste.js](examples/tui/paste.js) 复制到 `termole.toml` 同目录下的 `tui` 子目录，按需设置以下键。相对路径基于声明它的 TOML 文件所在目录。各场景独立选择，未配置的场景继续使用 Zig 自绘确认浮层。
+
+~~~toml
+[tui]
+paste = "tui/paste.js"
+# url = "tui/paste.js"
+# launcher = "tui/paste.js"
+# command = "tui/paste.js"
+# clipboard = "tui/paste.js"
+# primary = "tui/paste.js"
+~~~
+
+六个键依次对应多行粘贴、打开链接、URL 自定义启动器、正则外部命令、读取 Windows 剪贴板和读取主选区。脚本只能替换已触发的确认界面。OSC 52 仍受原来的授权策略和焦点检查限制。
+
+宿主在同一进程内打开属于当前终端的无边框窗口，通过 stdin 发送一份 UTF-8 JSON 后结束输入。脚本可以像独立启动时一样累积数据并在 `stdin.onEnd` 解析。
+
+~~~json
+{"type":"paste","title":"Paste text that may run commands?","preview":"echo Hello\necho World","lines":2,"bytes":21}
+~~~
+
+`preview` 将 CRLF、CR 统一为 LF，将其他控制字符转换为可见符号或替代字符。`bytes` 是预览正文的 UTF-8 字节数，`lines` 为 LF 数加一，空预览为零。读取剪贴板或主选区的授权请求始终使用空预览。示例支持方向键、Tab、Enter、Esc、鼠标点击、滚轮和翻页。
+
+**只配置你信任的脚本。** 脚本有权直接批准请求。宿主只接受脚本正常完成的显式 `exit(0)`，忽略脚本输出，批准后使用原来的快照。拒绝、取消、异常、关闭、其他退出码均不授权。文件缺失或编译失败时改用原生浮层，执行开始后出错不会再次询问。
 
 ### 在终端中使用外部管道
 

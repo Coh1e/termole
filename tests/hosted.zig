@@ -2190,6 +2190,10 @@ pub fn main(init: std.process.Init) !void {
     }
     for ([_][]const []const u8{
         &.{ exe, "--unknown-option" },
+        &.{ exe, "--js" },
+        &.{ exe, "--js", "program.js", "-e", self },
+        &.{ exe, "--js", "program.js", self },
+        &.{ exe, "--js", "program.js", "-H" },
         &.{ exe, "--client", pid, "-e" },
         &.{ exe, "--pipe" },
         &.{ exe, "--pipe", "-e" },

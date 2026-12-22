@@ -41,6 +41,14 @@ hide_when_maximized: bool = false,
 title: ?[:0]const u16 = null,
 app_id: ?[:0]const u16 = null,
 locked_title: bool = false,
+tui: struct {
+    paste: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    launcher: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    clipboard: ?[]const u8 = null,
+    primary: ?[]const u8 = null,
+} = .{},
 osc52: @import("vt").Terminal.ClipboardPolicy = .disabled,
 selection_target: SelectionTarget = .primary,
 word_breaks: []const u32 = &@import("vt").Terminal.word_breaks,
@@ -417,6 +425,9 @@ pub const Source = struct {
     hold: bool = false,
     io: std.Io,
     path: ?[]const u8,
+    tui_path: ?[]const u8 = null,
+    tui_args: []const []const u8 = &.{},
+    borderless: bool = false,
     js_path: ?[]const u8 = null,
     working_directory: ?[]const u8 = null,
     client_directory: ?[]const u8 = null,
@@ -464,6 +475,10 @@ pub const Source = struct {
         }
         errdefer cfg.context.deinit();
         for (self.overrides) |item| try cfg.applyOverride(self.io, arena, item);
+        if (self.borderless) {
+            cfg.decorations = .none;
+            cfg.border_width = 0;
+        }
         if (self.initial_size) |size| cfg.initial_size = size;
         if (self.initial_mode) |mode| cfg.initial_mode = mode;
         if (self.working_directory) |path| cfg.working_directory = path;
@@ -601,6 +616,9 @@ pub fn callbackUpdate(self: *const Config, io: std.Io, arena: std.mem.Allocator)
         } else try cfg.resolveDirectory(io, arena);
     }
     if (cfg.client_directory) |base| cfg.client_directory = try arena.dupe(u8, base);
+    inline for (@typeInfo(@TypeOf(cfg.tui)).@"struct".field_names) |f| {
+        if (@field(cfg.tui, f)) |path| @field(cfg.tui, f) = try arena.dupe(u8, path);
+    }
     try cfg.bindings.copyTo(arena);
     try cfg.mouse_bindings.copyTo(arena);
     try cfg.search_bindings.copyTo(arena);
@@ -809,7 +827,7 @@ fn parseInto(loader: *Loader, cfg: *Config, input: []const u8) !void {
         const main = eq(u8, section, "main");
         const colors = isColors(section);
         const scrollback = eq(u8, section, "scrollback");
-        if (!std.mem.startsWith(u8, section, "regex:") and !eq(u8, section, "environment") and !eq(u8, section, "security") and !eq(u8, section, "mouse") and !eq(u8, section, "csd") and !eq(u8, section, "touch") and !eq(u8, section, "tweak") and !main and !colors and !scrollback and !eq(u8, section, "key-bindings") and !eq(u8, section, "text-bindings") and !eq(u8, section, "url-bindings") and !eq(u8, section, "search-bindings") and !eq(u8, section, "mouse-bindings") and !eq(u8, section, "cursor") and !eq(u8, section, "url") and !eq(u8, section, "bell") and !eq(u8, section, "desktop-notifications")) return error.UnknownSection;
+        if (!std.mem.startsWith(u8, section, "regex:") and !eq(u8, section, "environment") and !eq(u8, section, "tui") and !eq(u8, section, "security") and !eq(u8, section, "mouse") and !eq(u8, section, "csd") and !eq(u8, section, "touch") and !eq(u8, section, "tweak") and !main and !colors and !scrollback and !eq(u8, section, "key-bindings") and !eq(u8, section, "text-bindings") and !eq(u8, section, "url-bindings") and !eq(u8, section, "search-bindings") and !eq(u8, section, "mouse-bindings") and !eq(u8, section, "cursor") and !eq(u8, section, "url") and !eq(u8, section, "bell") and !eq(u8, section, "desktop-notifications")) return error.UnknownSection;
         for (0..@intCast(table.u.tab.size)) |j| {
             const key = field(table, j);
             if (main and eq(u8, key, "include")) continue;
@@ -828,6 +846,20 @@ fn parseInto(loader: *Loader, cfg: *Config, input: []const u8) !void {
             if (main and (eq(u8, key, "initial-window-size-chars") or eq(u8, key, "initial-window-size-pixels"))) {
                 if (size_seen) return error.ConflictingWindowSizes;
                 size_seen = true;
+            }
+            if (eq(u8, section, "tui")) {
+                const raw = try setting.text();
+                if (raw.len == 0 or std.mem.indexOfScalar(u8, raw, 0) != null) return error.InvalidTuiPath;
+                if (loader.depth == 0) return error.InvalidTuiPath;
+                const base = std.fs.path.dirname(loader.stack[loader.depth - 1]) orelse return error.InvalidTuiPath;
+                const absolute = try std.fs.path.resolveAlloc(arena, &.{ base, raw });
+                inline for (@typeInfo(@TypeOf(cfg.tui)).@"struct".field_names) |f| {
+                    if (eq(u8, key, f)) {
+                        @field(cfg.tui, f) = absolute;
+                        break;
+                    }
+                } else return error.UnknownSetting;
+                continue;
             }
             try cfg.set(arena, section, key, setting);
         }
