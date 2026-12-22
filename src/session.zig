@@ -49,7 +49,9 @@ fn geometry(cols: u16, rows: u16) !Coord {
 }
 
 // Borrowed only during launch. A null stderr keeps diagnostics on ConPTY.
-pub const AppletStreams = struct { stdin: H, stdout: H, stderr: ?H = null };
+// Redirected sessions always track the process owning the external streams.
+pub const PipeConnection = struct { caller: H, streams: PipeStreams };
+pub const PipeStreams = struct { stdin: H, stdout: H, stderr: ?H = null };
 
 const Environment = std.process.Environ;
 const unicode_environment = 0x400;
@@ -316,11 +318,11 @@ pub const Session = struct {
         return launch(allocator, command, cols, rows, sink, null, null, null);
     }
 
-    pub fn launch(allocator: std.mem.Allocator, command: []const u8, cols: u16, rows: u16, sink: anytype, streams: ?AppletStreams, directory: ?[]const u8, environment: ?Environment.Map) !Session {
+    pub fn launch(allocator: std.mem.Allocator, command: []const u8, cols: u16, rows: u16, sink: anytype, streams: ?PipeStreams, directory: ?[]const u8, environment: ?Environment.Map) !Session {
         return launchWithLogin(allocator, command, cols, rows, sink, streams, directory, .{ .overrides = environment }, false, .{});
     }
 
-    pub fn launchWithLogin(allocator: std.mem.Allocator, command: []const u8, cols: u16, rows: u16, sink: anytype, streams: ?AppletStreams, directory: ?[]const u8, environment: ChildEnvironment, login: bool, owners: Owners) !Session {
+    pub fn launchWithLogin(allocator: std.mem.Allocator, command: []const u8, cols: u16, rows: u16, sink: anytype, streams: ?PipeStreams, directory: ?[]const u8, environment: ChildEnvironment, login: bool, owners: Owners) !Session {
         const size = try geometry(cols, rows);
         if (command.len == 0 or std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidCommand;
         const shell = if (login and streams == null) try loginCommand(allocator, command) else null;
@@ -829,7 +831,7 @@ fn expectBytes(pipe: H, expected: []const u8) !void {
     return error.Timeout;
 }
 
-test "applet streams preserve binary output before EOF and separate diagnostics" {
+test "pipe streams preserve binary output before EOF and separate diagnostics" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |redirect| {
         var capture = Capture{ .terminal = try @import("vt").Terminal.init(80, 24) };
@@ -905,7 +907,7 @@ fn waitForDescendant(job: H, process: H) !H {
     return error.Timeout;
 }
 
-test "failed Terminal and Applet launches release readers and preserve caller streams" {
+test "failed Terminal and Pipe launches release readers and preserve caller streams" {
     const a = std.testing.allocator;
     var sink = Capture{ .terminal = try @import("vt").Terminal.init(80, 24) };
     defer sink.terminal.deinit();
@@ -919,8 +921,8 @@ test "failed Terminal and Applet launches release readers and preserve caller st
     if (CreatePipe(&input, &sender, null, 0) == 0) return error.PipeFailed;
     defer _ = CloseHandle(input);
     defer _ = CloseHandle(sender);
-    const streams = AppletStreams{ .stdin = input, .stdout = writer, .stderr = writer };
-    for ([_]?AppletStreams{ null, streams }) |io| {
+    const streams = PipeStreams{ .stdin = input, .stdout = writer, .stderr = writer };
+    for ([_]?PipeStreams{ null, streams }) |io| {
         try std.testing.expectError(error.SpawnFailed, Session.launch(a, "termole-missing-session-23934.exe", 80, 24, &sink, io, null, null));
         try std.testing.expectEqual(null, sink.failure);
     }
@@ -1085,7 +1087,7 @@ pub const External = struct {
         }
     };
     // Each reader owns one bounded block. It cannot overwrite the block until
-    // the window has copied it, including across Applet script replacement.
+    // the window has copied it, including across Pipe script replacement.
     const Reader = struct {
         pipe: H,
         wake: H,

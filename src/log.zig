@@ -13,7 +13,7 @@ const Writer = @import("session").InputWriter;
 threadlocal var pipe: ?std.os.windows.HANDLE = null;
 threadlocal var writer: ?*Writer = null;
 
-// Probe before the Applet inherits stderr. Even a console-mode query can
+// Probe before the Pipe inherits stderr. Even a console-mode query can
 // queue behind a synchronous write on the shared pipe handle.
 pub fn init() void {
     const handle = std.Io.File.stderr().handle;
@@ -78,5 +78,12 @@ pub fn write(kind: Level, message: []const u8) void {
         var buffer: [512]u8 = undefined;
         const bytes = std.fmt.bufPrint(&buffer, format, .{ prefix, reset, message }) catch return;
         writer.?.enqueue(bytes) catch {};
-    } else std.debug.print(format, .{ prefix, reset, message });
+    } else {
+        // The parent shell may already be editing a new prompt when we fail.
+        var screen: c.CONSOLE_SCREEN_BUFFER_INFO = undefined;
+        if (c.GetConsoleScreenBufferInfo(std.Io.File.stderr().handle, &screen) != 0) {
+            const start: []const u8 = if (screen.dwCursorPosition.X == 0) "" else "\r\n";
+            std.debug.print("{s}{s}termole:{s} {s}\r\n", .{ start, prefix, reset, message });
+        } else std.debug.print(format, .{ prefix, reset, message });
+    }
 }

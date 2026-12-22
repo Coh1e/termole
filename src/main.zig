@@ -28,7 +28,7 @@ extern "ole32" fn CoUninitialize() void;
 
 fn attachCaller() void {
     // AttachConsole can replace standard handles. Keep redirected pipes and
-    // files, including independent stderr for Applet diagnostics.
+    // files, including independent stderr for Pipe diagnostics.
     const slots = [_]u32{ 0xfffffff6, 0xfffffff5, 0xfffffff4 };
     var saved: [3]?H = @splat(null);
     for (slots, &saved) |slot, *dst| {
@@ -61,7 +61,7 @@ fn openCaller() !H {
     return caller;
 }
 
-const usage = "termole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H] [[-- | -e] PROGRAM [ARG ...]]\ntermole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] applet [--stderr] -- PROGRAM [ARG ...]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (Terminal only)    -e PROGRAM [ARG ...]\n";
+const usage = "termole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H | --pipe [--stderr]] [[-- | -e] PROGRAM [ARG ...]]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (without --pipe)    -e PROGRAM [ARG ...]\n";
 
 // Save the UTF-16 offset before decoding each possible option. A positional
 // command must include the executable's original quotes in CreateProcessW.
@@ -120,6 +120,8 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         if (peer == null) pid_target = pid;
         first = nextOption(&args, &option_start);
     } else if (peer != null) return error.Usage;
+    var piped = false;
+    var redirect = false;
     options: while (first) |flag| {
         if (try log.option(flag, &args)) {
             first = nextOption(&args, &option_start);
@@ -140,7 +142,13 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
                 continue :options;
             }
         }
-        if (std.mem.eql(u8, flag, "-N") or std.mem.eql(u8, flag, "--no-wait")) {
+        if (std.mem.eql(u8, flag, "--pipe")) {
+            if (piped) return error.Usage;
+            piped = true;
+        } else if (std.mem.eql(u8, flag, "--stderr")) {
+            if (redirect) return error.Usage;
+            redirect = true;
+        } else if (std.mem.eql(u8, flag, "-N") or std.mem.eql(u8, flag, "--no-wait")) {
             if (pid_target == null and peer == null) return error.Usage;
             source.no_wait = true;
         } else if (std.mem.eql(u8, flag, "-E") or std.mem.eql(u8, flag, "--client-environment")) {
@@ -182,6 +190,8 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         } else break;
         first = nextOption(&args, &option_start);
     }
+    if (redirect and !piped) return error.Usage;
+    if (piped and (check_config or source.hold or source.no_wait or first == null)) return error.Usage;
     try overrides.appendSlice(a, dedicated.items);
     source.overrides = overrides.items;
     if (check_config) {
@@ -208,6 +218,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         if (source.js_path) |path| source.js_path = try std.fs.path.resolveAlloc(a, &.{ p.cwd, path });
     }
     const mode = first orelse "";
+    if (piped and std.mem.eql(u8, mode, "reload")) return error.Usage;
     if (std.mem.eql(u8, mode, "-v") or std.mem.eql(u8, mode, "--version")) {
         if (peer != null) return error.Usage;
         try std.Io.File.stdout().writeStreamingAll(io, "termole " ++ @import("metadata").version ++ "\n");
@@ -222,8 +233,8 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     }
     if (std.mem.eql(u8, mode, "--help") or std.mem.eql(u8, mode, "-h")) {
         if (peer != null) return error.Usage;
-        try std.Io.File.stdout().writeStreamingAll(io, "termole --server [--print-pid FILE|1|2]\n-s, --server    -p, --print-pid FILE|1|2\ntermole --client PID [OPTIONS...]\n-E, --client-environment    -N, --no-wait (client Terminal only)\n" ++ usage ++
-            "--class ID (alias for --app-id)    -D, --working-directory DIR\n" ++
+        try std.Io.File.stdout().writeStreamingAll(io, "termole --server [--print-pid FILE|1|2]\n-s, --server    -p, --print-pid FILE|1|2\ntermole --client PID [OPTIONS...]\n-E, --client-environment    -N, --no-wait (client without --pipe)\n" ++ usage ++
+            "--pipe    connect caller stdin/stdout (requires PROGRAM)    --stderr    also redirect stderr\n--class ID (alias for --app-id)    -D, --working-directory DIR\n" ++
             "-W, --window-size-chars COLSxROWS    -w, --window-size-pixels WIDTHxHEIGHT\n" ++
             "-m, --maximized    -F, --fullscreen    -L, --login-shell\n" ++
             "-d, --log-level info|warning|error|none    -l, --log-colorize[=never|always|auto]\n" ++
@@ -241,13 +252,8 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
         try window.reloadProcess(pid);
         return 0;
     }
-    const applet = std.mem.eql(u8, mode, "applet");
-    if (applet and (source.hold or source.no_wait)) return error.Usage;
-    var option = if (applet) (args.next() orelse return error.Usage) else mode;
-    const redirect = applet and std.mem.eql(u8, option, "--stderr");
-    if (redirect) option = args.next() orelse return error.Usage;
-    const separator = std.mem.eql(u8, option, "--") or (!applet and std.mem.eql(u8, option, "-e"));
-    if (first != null and !separator and (applet or option.len == 0 or option[0] == '-')) return error.Usage;
+    const separator = std.mem.eql(u8, mode, "--") or std.mem.eql(u8, mode, "-e");
+    if (first != null and !separator and (mode.len == 0 or mode[0] == '-')) return error.Usage;
     // Preserve the child's original Windows quoting, including empty arguments.
     const start = if (separator) args.index else option_start;
     const tail = std.mem.trimStart(u16, args.cmd_line[start..], &.{ ' ', '\t' });
@@ -255,30 +261,39 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     const command = if (first != null) try std.unicode.wtf16LeToWtf8Alloc(a, tail) else null;
     if (pid_target == null) try source.discover(a);
     if (peer == null and pid_target == null) try window.register();
-    if (!applet) {
-        if (pid_target) |pid| return server.request(io, pid, line, null, null, client_environment);
-        return window.run(source, command, null, null, peer);
-    }
-    const caller = if (peer) |p| try p.duplicate(0) else try openCaller();
-    defer _ = CloseHandle(caller);
+    const connection = if (piped) try connectStreams(peer, redirect) else null;
+    defer if (connection) |p| {
+        _ = CloseHandle(p.caller);
+        // Only the server owns duplicated stream handles. Local stdio is borrowed.
+        if (peer != null) {
+            _ = CloseHandle(p.streams.stdin);
+            _ = CloseHandle(p.streams.stdout);
+            if (p.streams.stderr) |h| _ = CloseHandle(h);
+        }
+    };
+    if (pid_target) |pid| return server.request(io, pid, line, connection, client_environment);
+    return window.run(source, command, connection, peer);
+}
+
+fn connectStreams(peer: ?server.Peer, redirect: bool) !@import("session").PipeConnection {
     if (peer) |p| {
+        const caller = try p.duplicate(0);
+        errdefer _ = CloseHandle(caller);
         const input = try p.duplicate(1);
-        defer _ = CloseHandle(input);
+        errdefer _ = CloseHandle(input);
         const output = try p.duplicate(2);
-        defer _ = CloseHandle(output);
-        const diag = if (redirect) try p.duplicate(3) else null;
-        defer if (diag) |h| {
-            _ = CloseHandle(h);
-        };
-        return window.run(source, command, caller, .{ .stdin = input, .stdout = output, .stderr = diag }, peer);
+        errdefer _ = CloseHandle(output);
+        return .{ .caller = caller, .streams = .{
+            .stdin = input,
+            .stdout = output,
+            .stderr = if (redirect) try p.duplicate(3) else null,
+        } };
     }
-    const streams = @import("session").AppletStreams{
+    return .{ .caller = try openCaller(), .streams = .{
         .stdin = std.Io.File.stdin().handle,
         .stdout = std.Io.File.stdout().handle,
         .stderr = if (redirect) std.Io.File.stderr().handle else null,
-    };
-    if (pid_target) |pid| return server.request(io, pid, line, caller, streams, client_environment);
-    return window.run(source, command, caller, streams, null);
+    } };
 }
 
 pub fn main(init: std.process.Init) void {

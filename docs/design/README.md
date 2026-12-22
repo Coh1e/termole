@@ -7,7 +7,7 @@
 - [3. 运行模型](runtime.md)
 - [4. Terminal](terminal.md)
 - [5. Pipe](pipe.md)
-- [6. Applet](applet.md)
+- [6. 终端标准流](stdio.md)
 - [7. 窗口与渲染](rendering.md)
 - [8. 配置系统](configuration.md)
 - [9. JavaScript 扩展](scripting.md)

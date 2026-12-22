@@ -1,23 +1,31 @@
 # Termole Zig 重写计划
 
-在 Windows 10 1809 及以上 x64 系统上用 Zig 实现 foot 可迁移功能与 [设计索引](../design/README.md) 所列能力的超集。用户可以独立运行 Shell 和 TUI，也可以从桌面工作流调用 Applet，通过标准流交换数据并取得退出状态。
+在 Windows 10 1809 及以上 x64 系统上用 Zig 实现 foot 可迁移功能与 [设计索引](../design/README.md) 所列能力的超集。用户可以独立运行 Shell 和 TUI，也可以从桌面工作流使用 `--pipe` 启动交互程序，通过标准流交换数据并取得退出状态。
 
-## 本阶段：复查桌面失败、验证独立剪贴板并补齐 foot 差异
+## 统一终端启动和管道参数
+
+- [x] 先验证普通 Shell。CMD、Windows PowerShell、PowerShell 7 和 WSL Bash 通过脚本发送命令、上方向键、Tab、Ctrl+C、多行输入和退出命令，核对历史、补全、输出与退出码 42。WSL 服务首次返回 E_UNEXPECTED，直接调用也失败，恢复后 Bash 复验通过。
+- [x] 将管道入口并入普通终端的 `--pipe` 参数，保留 `--stderr`，删除旧子命令、窗口默认值分支及独立脚本启动接口。
+- [x] 复验独立与托管管道、脚本任务迁移和完整回归，更新[标准流设计](../design/stdio.md)与 README。
+  - PowerShell 5.1、7 的六组重定向检查通过。真实 fzf 在 `--pipe -e`、`--pipe --` 以及直接写程序名时均用 load:accept 自动返回 PIPE_target。独立和托管默认 80×24，EOF 探针已同步更新。脚本专项 45/45，管道双重载通过。
+  - 最终 `zig build test single` 两种构建各 68/68 步，Debug 实跑 240/240、ReleaseSafe 实跑 209/209，其余复用缓存。首轮 DXGI 颜色、窗口 F6、EOF 窗口采样、PID 客户端超时等波动未确定共同原因。单独测得 CMD 客户端约 0.37 秒返回 19，ReleaseSafe 托管专项 22/22，完整回归按原断言通过。
+
+## 复查桌面失败、验证独立剪贴板并补齐 foot 差异
 
 - [x] 同一份 v0.2.0 ReleaseSafe 快照在解锁桌面后 73/73 步成功，字体、DXGI 和 Sixel 采样均恢复。Debug 也通过。未改渲染实现，截图不匹配时增加输入桌面访问诊断，保留原有断言。
 - [x] 本轮独立原生剪贴板复验通过。普通权限 CreateWindowStation 返回 5，仅对本次构建的 clipboard-test.exe 进行 UAC 提权后退出码 0。创建具名窗口站后，原主线程 SetThreadDesktop 失败。改为新线程先切换桌面，确认隔离后再建立窗口，退出并回收线程后才关闭桌面。
-- [x] 单文件发行与 Windows 10 1809 x64 编译目标（本阶段本机范围）。目标 win10_rs5，使用 icuuc.dll、GUI 子系统和父控制台连接。Windows 11 build 26300 的系统 ConPTY 会吞掉部分查询，改用内嵌运行库并在缓存不可用时回退系统版。ReleaseSafe 首轮 415/415，最后一轮 66/66 步、实跑 204/204，含 Applet 和许可查询。独立目录仅 termole.exe，Shell 启动 cmd.exe 时未新增 Windows Terminal，PrintWindow 采到 2228 个非背景样本，管道 CLI 返回 42。交互式 CMD 需 start /wait 获取同步等待语义。Windows 10 1809 与旧版 Windows 11 尚未实机验收。
+- [x] 单文件发行与 Windows 10 1809 x64 编译目标（本阶段本机范围）。目标 win10_rs5，使用 icuuc.dll、GUI 子系统和父控制台连接。Windows 11 build 26300 的系统 ConPTY 会吞掉部分查询，改用内嵌运行库并在缓存不可用时回退系统版。ReleaseSafe 首轮 415/415，最后一轮 66/66 步、实跑 204/204，含管道会话和许可查询。独立目录仅 termole.exe，Shell 启动 cmd.exe 时未新增 Windows Terminal，PrintWindow 采到 2228 个非背景样本，管道 CLI 返回 42。交互式 CMD 需 start /wait 获取同步等待语义。Windows 10 1809 与旧版 Windows 11 尚未实机验收。
 - [x] 按[验收缺口](gaps.md)完成 foot 1.28.0 本阶段本机可验范围。
   - 收尾回归。真实拖动改用 SendInput 并读回指针位置，Debug 和 ReleaseSafe 各连续两轮 15/15 步。托管搜索核对原窗口标题转换，仅对未生效的空搜索启动补发一次 F5。响铃焦点与限频专项随输入测试通过。最终默认回归两种构建各 66/66 步、实跑 240/240 项通过，未变化项复用缓存。
   - 范围外。旧系统实机、跨屏 DPI、触屏和人工感知验收另列。Windows 平台适配及已确认的行为差异保留。历史指针错误 5、标题超时及注入轮单次探针管道关闭未能确定唯一诱因，最终回归未复现。详见[逐项验证记录](foot-evidence.md)。
-  - [逐项验证记录](foot-evidence.md) · 输入、渲染、协议与桌面测试。已实测 Windows 通知横幅、焦点抑制、人工点击恢复窗口并置前、OSC 99 关闭，修复仅删除托盘图标后横幅仍可见的问题。独立与托管各复验 7 组命令行参数，受控延迟复现 `keypad-probe-ready` 超时并修复跨阶段共用计时器的问题，单阶段超时负例通过。独立与托管 Terminal、Applet 已读回默认及显式行列数，`test-hosted` 两种构建均通过 22/22 步。
+  - [逐项验证记录](foot-evidence.md) · 输入、渲染、协议与桌面测试。已实测 Windows 通知横幅、焦点抑制、人工点击恢复窗口并置前、OSC 99 关闭，修复仅删除托盘图标后横幅仍可见的问题。独立与托管各复验 7 组命令行参数，受控延迟复现 `keypad-probe-ready` 超时并修复跨阶段共用计时器的问题，单阶段超时负例通过。独立与托管 普通及管道会话已读回默认及显式行列数，`test-hosted` 两种构建均通过 22/22 步。
   - I397、I426 的 12 种窗口启动组合通过，覆盖像素尺寸、最大化与全屏优先级和恢复。新增检查前后两轮默认套件 Debug、ReleaseSafe 均通过 66/66 步，实跑 191/191。
   - I201、I384、I448 已核对 WARP 字形边缘、主题切换和粗体提亮。I234 按确认保留末键 Shift 规则，URL 和命名正则的复制与粘贴均已验证。 修正 DXGI 回退装饰线跨帧采样。最终 Debug、ReleaseSafe 默认套件各 66/66 步、实跑 194/194。
   - I873、I886 已按确认对齐 foot 的 URL 下划线默认值，保留显式旧外观并更新 README。I465、I1766 已验四种复制目标和双向拖选。
-  - 已隔离剪贴板命令测试的焦点和修饰键，并为 Applet EOF 增加输入同步标记。两项受控复现及负例见[验证记录](foot-evidence.md)。I460、I1776、I1783 已通过双击选词与搜索边界对照。 最终两种构建输入专项各 49/49，默认套件各 66/66 步，Debug 实跑 197/197、ReleaseSafe 228/228。
+  - 已隔离剪贴板命令测试的焦点和修饰键，并为管道会话 EOF 增加输入同步标记。两项受控复现及负例见[验证记录](foot-evidence.md)。I460、I1776、I1783 已通过双击选词与搜索边界对照。 最终两种构建输入专项各 49/49，默认套件各 66/66 步，Debug 实跑 197/197、ReleaseSafe 228/228。
   - [鼠标绑定](parity/configuration/mouse-bindings.md)已实测三击、四击、右键扩选、双轴滚轮、应用捕获覆盖、中键粘贴和缩放重绑。 Debug 和 ReleaseSafe 输入专项各 52/52，默认套件各 66/66 步、实跑 200/200。
   - I1328–I1351 按确认对齐备用屏幕普通输入的八种回滚快捷键，已更新 README。I1520–I1648 [搜索绑定](parity/configuration/search-bindings.md)已补本机验证。
-  - 托管重载与 URL 确认框改用原窗口按键往返确认，脚本退出改为隔离桌面、独立限时、ConPTY 字节与真实 Shell 双重验证。历史三次异常的确切诱因未复现。I1365、I1659、I1663 已核对搜索入口及 URL 动作优先级。Debug、ReleaseSafe 输入各 55/55，完整默认各 66/66 步、234/234。Applet 重载追加各五轮均 16/16 步，含错误字节负例的说明见[验证记录](foot-evidence.md)。
+  - 托管重载与 URL 确认框改用原窗口按键往返确认，脚本退出改为隔离桌面、独立限时、ConPTY 字节与真实 Shell 双重验证。历史三次异常的确切诱因未复现。I1365、I1659、I1663 已核对搜索入口及 URL 动作优先级。Debug、ReleaseSafe 输入各 55/55，完整默认各 66/66 步、234/234。管道会话重载追加各五轮均 16/16 步，含错误字节负例的说明见[验证记录](foot-evidence.md)。
   - I1458、I1462 已按确认对齐备用屏幕提示符跳转键并更新 README。I1324、I1368–I1376、I1466、I1492 已补[快捷键验收](parity/configuration/key-bindings.md)。Debug、ReleaseSafe 输入各 57/57，WARP 渲染各 38/38，默认套件各 66/66 步、236/236。
   - I1379–I1393、I1511 已验证派生终端、窗口状态往返、四种 Pipe 来源与定向关闭。修复重复进入全屏时普通边框回返，按确认转交备用屏幕的 pipe-scrollback 快捷键。Debug、ReleaseSafe 输入各 57/57，默认套件各 66/66 步、实跑 205/205，见[窗口与 Pipe 验证](foot-evidence.md)。
   - I506、I841–I858、I1354–I1361、I1432、I1452 已补环境变量、回滚指示器、双来源粘贴和命名正则多目标[验证](foot-evidence.md)。Debug、ReleaseSafe 输入各 58/58，WARP 渲染各 39/39，默认套件各 66/66 步、实跑 207/207。

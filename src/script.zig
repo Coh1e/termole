@@ -39,7 +39,7 @@ pub const Command = union(enum) {
 pub const Entry = struct {
     next: ?*Entry = null,
     id: u32 = 0,
-    applet: bool,
+    pipe: bool,
     data: *anyopaque,
     info: *const fn (*anyopaque, std.mem.Allocator) anyerror!Terminal.SessionInfo,
     text: *const fn (*anyopaque, std.mem.Allocator, Terminal.Source) anyerror![]u8,
@@ -101,7 +101,7 @@ pub const Runtime = struct {
     sessions: ?*Entry = null,
     last_id: u32 = 0,
     // All script registrations run under the runtime lock. A replacement
-    // context can register listeners before it adopts existing applets.
+    // context can register listeners before it adopts existing pipe tasks.
     next_callback_id: i32 = 1,
 
     // Callbacks hold this same lock, so an entry cannot outlive its window.
@@ -225,11 +225,10 @@ pub const Runtime = struct {
             .{ "executeCommand", executeCommand, 1 },
             .{ "setWindowMode", setWindowMode, 1 },
             .{ "openTerminal", openTerminal, 0 },
-            .{ "openApplet", openApplet, 2 },
-            .{ "writeApplet", writeApplet, 2 },
-            .{ "endApplet", endApplet, 1 },
-            .{ "applets", listApplets, 0 },
-            .{ "attachApplet", attachApplet, 2 },
+            .{ "writeTask", writeTask, 2 },
+            .{ "endTask", endTask, 1 },
+            .{ "pipeTasks", listPipeTasks, 0 },
+            .{ "attachTask", attachTask, 2 },
             .{ "readFile", readFile, 1 },
             .{ "readTextFile", readTextFile, 1 },
             .{ "writeFile", writeFile, 2 },
@@ -354,11 +353,11 @@ pub const Context = struct {
     }
 
     // Preserve the native streams and their IDs, never the old JS values.
-    pub fn prepareAppletTransfer(self: Context, replacement: Context) !void {
+    pub fn preparePipeTransfer(self: Context, replacement: Context) !void {
         const old = self.callbacks orelse return;
         var count: usize = 0;
         for (old.list.items) |item| {
-            if (item.applet) count += 1;
+            if (item.pipe) count += 1;
         }
         if (count == 0) return;
         const next = replacement.callbacks orelse return error.NoScriptContext;
@@ -371,18 +370,18 @@ pub const Context = struct {
         try next.list.ensureUnusedCapacity(std.heap.page_allocator, count);
     }
 
-    // Requires prepareAppletTransfer with no intervening script callbacks.
-    pub fn transferPreparedApplets(self: Context, replacement: Context) void {
+    // Requires preparePipeTransfer with no intervening script callbacks.
+    pub fn transferPreparedPipes(self: Context, replacement: Context) void {
         const old = self.callbacks orelse return;
         const next = replacement.callbacks orelse return;
         for (old.list.items) |*item| {
-            if (!item.applet) continue;
+            if (!item.pipe) continue;
             next.list.appendAssumeCapacity(.{
                 .id = item.id,
                 .callback = .{ .tag = js.JS_TAG_UNDEFINED },
                 .period = 0,
                 .due = GetTickCount64(),
-                .applet = true,
+                .pipe = true,
                 .process = item.process,
             });
             item.process = null;
@@ -515,7 +514,7 @@ pub const Context = struct {
         if (timer.due > start) return .none;
         var chunk = false;
         if (timer.process) |process| {
-            if (timer.applet and js.JS_IsUndefined(timer.callback) != 0) {
+            if (timer.pipe and js.JS_IsUndefined(timer.callback) != 0) {
                 // Give reload handlers the first chance to attach before draining.
                 for (timers.list.items) |pending| {
                     if (pending.event != null and pending.event.?.kind == .reload) {
@@ -540,7 +539,7 @@ pub const Context = struct {
             };
             if (!done) {
                 timers.list.items[index].due = start;
-                if (!timer.applet or (!process.write_complete and process.stdout.bytes.items.len == 0 and process.stderr.bytes.items.len == 0)) return .none;
+                if (!timer.pipe or (!process.write_complete and process.stdout.bytes.items.len == 0 and process.stderr.bytes.items.len == 0)) return .none;
                 chunk = true;
             }
         }
@@ -702,7 +701,7 @@ fn listSessions(context: ?*js.JSContext, _: js.JSValue, argc: c_int, _: [*c]js.J
         if (js.JS_IsException(item) != 0 or
             js.JS_DefinePropertyValueStr(ctx, item, "id", js.JS_NewUint32(ctx, entry.id), js.JS_PROP_C_W_E) < 0 or
             js.JS_DefinePropertyValueStr(ctx, item, "current", js.JS_NewBool(ctx, @intFromBool(entry.data == session.data)), js.JS_PROP_C_W_E) < 0 or
-            js.JS_DefinePropertyValueStr(ctx, item, "applet", js.JS_NewBool(ctx, @intFromBool(entry.applet)), js.JS_PROP_C_W_E) < 0)
+            js.JS_DefinePropertyValueStr(ctx, item, "pipe", js.JS_NewBool(ctx, @intFromBool(entry.pipe)), js.JS_PROP_C_W_E) < 0)
         {
             js.JS_FreeValue(ctx, item);
             js.JS_FreeValue(ctx, result);
@@ -906,7 +905,7 @@ const CallbackQueue = struct {
         shortcut: bool = false,
         process: ?*External = null,
         http: ?*Http = null,
-        applet: bool = false,
+        pipe: bool = false,
         message: ?*Terminal.Notification = null,
 
         fn release(self: Callback, ctx: *js.JSContext) void {
@@ -1159,14 +1158,30 @@ fn httpGet(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSV
 }
 
 fn runProcess(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSValue) callconv(.c) js.JSValue {
-    return startTask(context.?, argc, argv, false);
+    const ctx = context.?;
+    // Options must not reinterpret a byte view (even one with a "pipe" property).
+    if (argc == 3 and js.JS_IsObject(argv[1]) != 0) {
+        const plain = js.JS_NewObject(ctx);
+        if (js.JS_IsException(plain) != 0) return plain;
+        defer js.JS_FreeValue(ctx, plain);
+        if (js.JS_GetClassID(argv[1]) == js.JS_GetClassID(plain)) {
+            const pipe = js.JS_GetPropertyStr(ctx, argv[1], "pipe");
+            if (js.JS_IsException(pipe) != 0) return pipe;
+            defer js.JS_FreeValue(ctx, pipe);
+            if (js.JS_IsBool(pipe) == 0 or js.JS_ToBool(ctx, pipe) == 0)
+                return js.JS_ThrowTypeError(ctx, "expected {pipe: true, stderr?: boolean}");
+            const diag = js.JS_GetPropertyStr(ctx, argv[1], "stderr");
+            if (js.JS_IsException(diag) != 0) return diag;
+            defer js.JS_FreeValue(ctx, diag);
+            if (js.JS_IsUndefined(diag) == 0 and js.JS_IsBool(diag) == 0)
+                return js.JS_ThrowTypeError(ctx, "expected boolean stderr");
+            return startTask(ctx, argc, argv, js.JS_ToBool(ctx, diag) != 0);
+        }
+    }
+    return startTask(ctx, argc, argv, null);
 }
 
-fn openApplet(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSValue) callconv(.c) js.JSValue {
-    return startTask(context.?, argc, argv, true);
-}
-
-fn appletLine(command: []const u8, hosted: bool, redirect: bool) ![]u8 {
+fn pipeLine(command: []const u8, hosted: bool, redirect: bool) ![]u8 {
     const a = std.heap.page_allocator;
     if (std.mem.trim(u8, command, " \t").len == 0 or command.len > 32767 * 3 or std.mem.indexOfScalar(u8, command, 0) != null)
         return error.InvalidCommand;
@@ -1178,10 +1193,11 @@ fn appletLine(command: []const u8, hosted: bool, redirect: bool) ![]u8 {
     defer a.free(exe);
     var buf: [32]u8 = undefined;
     const client = if (hosted) try std.fmt.bufPrint(&buf, "--client {d} ", .{win.GetCurrentProcessId()}) else "";
-    return std.fmt.allocPrint(a, "\"{s}\" {s}applet {s}-- {s}", .{ exe, client, if (redirect) @as([]const u8, "--stderr ") else "", command });
+    return std.fmt.allocPrint(a, "\"{s}\" {s}--pipe {s}-e {s}", .{ exe, client, if (redirect) @as([]const u8, "--stderr ") else "", command });
 }
 
-fn startTask(ctx: *js.JSContext, argc: c_int, argv: [*c]js.JSValue, applet: bool) js.JSValue {
+fn startTask(ctx: *js.JSContext, argc: c_int, argv: [*c]js.JSValue, redirect: ?bool) js.JSValue {
+    const pipe = redirect != null;
     const data = js.JS_GetContextOpaque(ctx) orelse return js.JS_ThrowTypeError(ctx, "inactive context");
     const host: *Host = @ptrCast(@alignCast(data));
     if (host.runtime == null or (argc != 2 and argc != 3) or js.JS_IsString(argv[0]) == 0 or js.JS_IsFunction(ctx, argv[@intCast(argc - 1)]) == 0)
@@ -1197,14 +1213,14 @@ fn startTask(ctx: *js.JSContext, argc: c_int, argv: [*c]js.JSValue, applet: bool
     if (command == null) return .{ .tag = js.JS_TAG_EXCEPTION };
     defer js.JS_FreeCString(ctx, command);
     const a = std.heap.page_allocator;
-    if (applet and (host.session == null or (argc == 3 and js.JS_IsBool(argv[1]) == 0)))
-        return js.JS_ThrowTypeError(ctx, "expected active session and optional redirect boolean");
-    const line = if (applet) appletLine(command[0..len], host.session.?.hosted, argc == 3 and js.JS_ToBool(ctx, argv[1]) != 0) catch |err|
+    if (pipe and host.session == null)
+        return js.JS_ThrowTypeError(ctx, "expected active session");
+    const line = if (pipe) pipeLine(command[0..len], host.session.?.hosted, redirect.?) catch |err|
         return js.JS_ThrowInternalError(ctx, "%s", @errorName(err).ptr) else command[0..len];
-    defer if (applet) a.free(line);
+    defer if (pipe) a.free(line);
     queue.list.ensureUnusedCapacity(a, 1) catch return js.JS_ThrowOutOfMemory(ctx);
     const process = a.create(External) catch return js.JS_ThrowOutOfMemory(ctx);
-    const result = if (applet) External.spawn(line, host.config.working_directory, "", true, .{ .base = host.config.client_environment, .overrides = host.config.environment }) else startBuffered(ctx, line, host.config, if (argc == 3) argv[1] else null);
+    const result = if (pipe) External.spawn(line, host.config.working_directory, "", true, .{ .base = host.config.client_environment, .overrides = host.config.environment }) else startBuffered(ctx, line, host.config, if (argc == 3) argv[1] else null);
     process.* = result catch |err| {
         a.destroy(process);
         if (err == error.InputException) return .{ .tag = js.JS_TAG_EXCEPTION };
@@ -1212,21 +1228,21 @@ fn startTask(ctx: *js.JSContext, argc: c_int, argv: [*c]js.JSValue, applet: bool
     };
     const id = queue.next_id.*;
     queue.next_id.* += 1;
-    queue.list.appendAssumeCapacity(.{ .id = id, .callback = js.JS_DupValue(ctx, argv[@intCast(argc - 1)]), .due = GetTickCount64(), .period = 0, .process = process, .applet = applet });
+    queue.list.appendAssumeCapacity(.{ .id = id, .callback = js.JS_DupValue(ctx, argv[@intCast(argc - 1)]), .due = GetTickCount64(), .period = 0, .process = process, .pipe = pipe });
     return js.JS_NewInt32(ctx, id);
 }
 
-fn getApplet(ctx: *js.JSContext, value: js.JSValue) ?*External {
+fn getPipeTask(ctx: *js.JSContext, value: js.JSValue) ?*External {
     const data = js.JS_GetContextOpaque(ctx) orelse return null;
     const host: *Host = @ptrCast(@alignCast(data));
     const id = callbackId(ctx, value) orelse return null;
     for (host.timers.list.items) |entry| {
-        if (entry.applet and id == entry.id) return entry.process;
+        if (entry.pipe and id == entry.id) return entry.process;
     }
     return null;
 }
 
-fn listApplets(context: ?*js.JSContext, _: js.JSValue, argc: c_int, _: [*c]js.JSValue) callconv(.c) js.JSValue {
+fn listPipeTasks(context: ?*js.JSContext, _: js.JSValue, argc: c_int, _: [*c]js.JSValue) callconv(.c) js.JSValue {
     const ctx = context.?;
     if (argc != 0 or activeSession(ctx) == null) return js.JS_ThrowTypeError(ctx, "expected active session and no arguments");
     const host: *Host = @ptrCast(@alignCast(js.JS_GetContextOpaque(ctx).?));
@@ -1234,7 +1250,7 @@ fn listApplets(context: ?*js.JSContext, _: js.JSValue, argc: c_int, _: [*c]js.JS
     if (js.JS_IsException(ids) != 0) return ids;
     var index: u32 = 0;
     for (host.timers.list.items) |entry| {
-        if (!entry.applet) continue;
+        if (!entry.pipe) continue;
         if (js.JS_DefinePropertyValueUint32(ctx, ids, index, js.JS_NewInt32(ctx, entry.id), js.JS_PROP_C_W_E) < 0) {
             js.JS_FreeValue(ctx, ids);
             return .{ .tag = js.JS_TAG_EXCEPTION };
@@ -1244,10 +1260,10 @@ fn listApplets(context: ?*js.JSContext, _: js.JSValue, argc: c_int, _: [*c]js.JS
     return ids;
 }
 
-fn attachApplet(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSValue) callconv(.c) js.JSValue {
+fn attachTask(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSValue) callconv(.c) js.JSValue {
     const ctx = context.?;
-    if (argc != 2 or js.JS_IsFunction(ctx, argv[1]) == 0) return js.JS_ThrowTypeError(ctx, "expected applet id and callback");
-    const task = getApplet(ctx, argv[0]) orelse return js.JS_ThrowRangeError(ctx, "unknown applet");
+    if (argc != 2 or js.JS_IsFunction(ctx, argv[1]) == 0) return js.JS_ThrowTypeError(ctx, "expected pipe id and callback");
+    const task = getPipeTask(ctx, argv[0]) orelse return js.JS_ThrowRangeError(ctx, "unknown pipe");
     const host: *Host = @ptrCast(@alignCast(js.JS_GetContextOpaque(ctx).?));
     for (host.timers.list.items) |*entry| {
         if (entry.process != task) continue;
@@ -1259,18 +1275,18 @@ fn attachApplet(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]j
     unreachable;
 }
 
-fn endApplet(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSValue) callconv(.c) js.JSValue {
+fn endTask(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSValue) callconv(.c) js.JSValue {
     const ctx = context.?;
-    if (argc != 1) return js.JS_ThrowTypeError(ctx, "expected applet id");
-    const task = getApplet(ctx, argv[0]) orelse return js.JS_ThrowRangeError(ctx, "unknown applet");
+    if (argc != 1) return js.JS_ThrowTypeError(ctx, "expected pipe id");
+    const task = getPipeTask(ctx, argv[0]) orelse return js.JS_ThrowRangeError(ctx, "unknown pipe");
     task.endInput();
     return .{ .tag = js.JS_TAG_UNDEFINED };
 }
 
-fn writeApplet(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSValue) callconv(.c) js.JSValue {
+fn writeTask(context: ?*js.JSContext, _: js.JSValue, argc: c_int, argv: [*c]js.JSValue) callconv(.c) js.JSValue {
     const ctx = context.?;
-    if (argc != 2 and (argc != 3 or js.JS_IsBool(argv[2]) == 0)) return js.JS_ThrowTypeError(ctx, "expected applet id, data and optional notification flag");
-    const task = getApplet(ctx, argv[0]) orelse return js.JS_ThrowRangeError(ctx, "unknown applet");
+    if (argc != 2 and (argc != 3 or js.JS_IsBool(argv[2]) == 0)) return js.JS_ThrowTypeError(ctx, "expected pipe id, data and optional notification flag");
+    const task = getPipeTask(ctx, argv[0]) orelse return js.JS_ThrowRangeError(ctx, "unknown pipe");
     var view = InputView{};
     defer view.deinit(ctx);
     const bytes = view.readData(ctx, argv[1]) catch return .{ .tag = js.JS_TAG_EXCEPTION };
@@ -2765,8 +2781,8 @@ test "session callbacks expose VT snapshots, selection and length-delimited UTF-
     var other = Fixture{ .term = try Terminal.init(10, 2) };
     defer other.term.deinit();
     other.term.write("\x1b]2;窗口\x07\x1b]7;file:///D:/demo\x07");
-    var first = Entry{ .data = &fixture, .info = Fixture.info, .text = Fixture.text, .post = Fixture.post, .applet = false };
-    var second = Entry{ .data = &other, .info = Fixture.info, .text = Fixture.text, .post = Fixture.post, .applet = true };
+    var first = Entry{ .data = &fixture, .info = Fixture.info, .text = Fixture.text, .post = Fixture.post, .pipe = false };
+    var second = Entry{ .data = &other, .info = Fixture.info, .text = Fixture.text, .post = Fixture.post, .pipe = true };
     try rt.attach(&first);
     defer rt.detach(&first);
     try rt.attach(&second);
@@ -2783,7 +2799,7 @@ test "session callbacks expose VT snapshots, selection and length-delimited UTF-
         \\  if (termole.text() !== 'hello 世界\nlast') throw Error('visible');
         \\  Object.defineProperty(Object.prototype, 'id', {set() { throw Error('inherited id'); }});
         \\  Object.defineProperty(Array.prototype, 0, {set() { throw Error('inherited index'); }, configurable:true});
-        \\  const target = termole.sessions().find(entry => !entry.current && entry.applet);
+        \\  const target = termole.sessions().find(entry => !entry.current && entry.pipe);
         \\  delete Array.prototype[0];
         \\  const local = termole.sessionInfo(), remote = termole.sessionInfo(target.id);
         \\  if (local.cols !== 20 || local.title !== null || local.directoryUri !== null || local.alternateScreen) throw Error('local');

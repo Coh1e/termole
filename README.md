@@ -2,11 +2,13 @@
 
 [项目文档](docs/README.md)
 
-Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，也可以从脚本打开交互窗口，通过 Applet 收发数据并取得退出状态。
+Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，也可以从脚本打开交互窗口，通过 `--pipe` 收发数据并取得退出状态。
 
-## 下载并运行 v0.2.2
+从 v0.2.2 升级时，请将 `applet -- PROGRAM` 改为 `--pipe -e PROGRAM`。旧子命令已移除。脚本请改用 [termole.run 的管道选项](#从脚本启动管道任务)。
 
-[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.2/termole.exe)
+## 下载并运行 v0.2.3
+
+[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.3/termole.exe)
 
 只需下载这一个文件，双击即可打开默认 Shell。无需安装或解压。目标系统为 Windows 10 1809 及以上版本（x64），已在 Windows 11 x64 验证，Windows 10 1809 和早期 Windows 11 尚未实机验证。
 
@@ -20,9 +22,9 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 首次启动终端时，程序会在用户临时目录的 `Termole-ConPTY-1.25.261109001` 子目录中展开内嵌的微软运行库，加载前逐字节核对。缓存不可用时回退到系统 ConPTY，部分终端控制序列可能被系统拦截。
 
-交互式 CMD 需要等待进程结束时，请用 `start "" /wait termole.exe -- cmd.exe`。在 PowerShell 中可用 `(Start-Process .\termole.exe -ArgumentList "--","cmd.exe" -Wait -PassThru).ExitCode`。脚本调用 Applet 时请直接启动进程，连接标准流并等待进程结束。
+交互式 CMD 需要等待进程结束时，请用 `start "" /wait termole.exe -- cmd.exe`。在 PowerShell 中可用 `(Start-Process .\termole.exe -ArgumentList "--","cmd.exe" -Wait -PassThru).ExitCode`。脚本调用管道任务时请直接启动进程，连接标准流并等待进程结束。
 
-[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.2) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.2/docs/plan/parity/results.md)
+[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.3) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.3/docs/plan/parity/results.md)
 
 ## 构建和测试 Zig 版
 
@@ -52,10 +54,10 @@ zig build terminfo "-Dtic=C:\Program Files\Git\usr\bin\tic.exe" -p zig-info
 - `zig build test-input` 检查日志自动着色、URL 标签、正则匹配、高精度滚轮的累积和方向切换。键盘测试向窗口处理函数传入固定的修饰键状态和按键消息，由真实 ConPTY 子进程核对收到的字节。完整测试已包含这些用例，请分开运行两个命令，以免窗口争抢焦点。
 - `zig build test-script` 检查 QuickJS 模块、脚本重载、事件、定时器、外部进程和本地 HTTP 请求。
 - `zig build test-render` 用 Direct2D 在内存位图中检查文字压缩、矩形选区、链接下划线和 Sixel 边界，覆盖开启和关闭伽马校正两种设置。该测试不涉及桌面合成和窗口呈现。
-- `zig build test-hosted` 在独立的 Windows 桌面上启动真实窗口和子进程，检查 Server 会话隔离、Applet 双向字节流、热重载、Pipe、搜索和脚本控制。确认框、系统菜单和键盘移动窗口都在该桌面内操作，不切换用户桌面。此步骤不检查渲染像素。
-- `zig build test-applet-reload` 启动两个 Applet，连续重载脚本两次，核对任务 ID、二进制输出、写入完成通知、EOF、诊断和退出码。每次执行都会重新启动测试进程。
+- `zig build test-hosted` 在独立的 Windows 桌面上启动真实窗口和子进程，检查 Server 会话隔离、管道任务双向字节流、热重载、Pipe、搜索和脚本控制。确认框、系统菜单和键盘移动窗口都在该桌面内操作，不切换用户桌面。此步骤不检查渲染像素。
+- `zig build test-pipe-reload` 启动两个管道任务，连续重载脚本两次，核对任务 ID、二进制输出、写入完成通知、EOF、诊断和退出码。每次执行都会重新启动测试进程。
 
-完整的 `zig build test` 需要已解锁的交互式桌面。托管交互用例在单独的 Windows 桌面运行，避免用户输入混入快捷键与字节流测试。活动桌面另行检查 Applet 收到 EOF 后、热重载后及保留终端窗口中的 Sixel 和反色像素。任一组失败都会使完整测试失败。
+完整的 `zig build test` 需要已解锁的交互式桌面。托管交互用例在单独的 Windows 桌面运行，避免用户输入混入快捷键与字节流测试。活动桌面另行检查管道任务收到 EOF 后、热重载后及保留终端窗口中的 Sixel 和反色像素。任一组失败都会使完整测试失败。
 
 示例先写入 `old`，再回到行首、擦除并写入 `new`，预期输出为 `new`。回放工具使用 80 列、24 行的网格，在标准输入结束后输出纯文本，供开发测试使用。它不会启动 Shell 或打开窗口。
 
@@ -209,19 +211,25 @@ Termole 还会回答下列到达 VT 核心的查询。ConPTY 可能自行回答�
 
 传统单字节报告只覆盖前 223 行和前 223 列，超出范围的事件不发送。传统格式和 urxvt（1015）在释放时使用固定按钮码 3，SGR 保留按钮和修饰键。窗口失去键盘焦点时，发给程序的鼠标报告不包含 Shift、Alt 或 Ctrl 状态。
 
-应用启用终端鼠标跟踪时，点击、移动和滚轮事件按应用请求的模式发送。按住 Shift 可临时使用本地选区和历史回滚。例如，将 `fzf.exe` 加入 PATH 后，可以执行以下命令，点击候选项再按 Enter 取得结果。
+应用启用终端鼠标跟踪时，点击、移动和滚轮事件按应用请求的模式发送。按住 Shift 可临时使用本地选区和历史回滚。例如，
+
+### 在终端中使用外部管道
+
+交互式 Shell 使用 `termole -e pwsh.exe`。即使调用方重定向标准流，Shell 仍连接终端。只有显式指定 `--pipe` 才把调用方的输入和输出交给程序。必须指定程序，不能与 `-H` 或 `-N` 合用。`--stderr` 仅可配合 `--pipe`。程序名可以直接写在选项后，也可用 `-e` 或 `--` 引出。
+
+将 `fzf.exe` 加入 PATH 后，可以执行以下命令，点击候选项再按 Enter 取得结果。
 
 ~~~powershell
-1..20 | ForEach-Object { "item-$_" } | .\zig-out\bin\termole.exe applet -- fzf.exe --layout=reverse --no-info --no-sort
+1..20 | ForEach-Object { "item-$_" } | .\zig-out\bin\termole.exe --pipe -e fzf.exe --layout=reverse --no-info --no-sort
 ~~~
 
-开发 Applet 时，用 `stdin` 读取调用方输入，用 `stdout` 返回原始字节。调用方可以边写边读，关闭输入后仍可继续接收结果。程序可通过 `CONIN$` 读取窗口按键，默认用 `stderr` 绘制界面。若使用 `applet --stderr -- PROGRAM` 将程序的 `stderr` 也重定向给调用方，请改用 `CONOUT$` 绘制界面。Termole 自身的诊断写入调用方的 `stderr`。
+开发管道任务时，用 `stdin` 读取调用方输入，用 `stdout` 返回原始字节。调用方可以边写边读，关闭输入后仍可继续接收结果。程序可通过 `CONIN$` 读取窗口按键，默认用 `stderr` 绘制界面。若使用 `--pipe --stderr -e PROGRAM` 将程序的 `stderr` 也重定向给调用方，请改用 `CONOUT$` 绘制界面。Termole 自身的诊断写入调用方的 `stderr`。
 
-Applet 等待用户确认打开链接、运行外部命令、粘贴多行文本或读取剪贴板时，如果调用方或任务退出，窗口会自动取消确认并关闭。任务正常退出时，调用方仍取得任务的退出状态。
+管道任务等待用户确认打开链接、运行外部命令、粘贴多行文本或读取剪贴板时，如果调用方或任务退出，窗口会自动取消确认并关闭。任务正常退出时，调用方仍取得任务的退出状态。
 
 热重载成功后，窗口会取消旧配置下待确认的操作，保留当前会话。仅准备或取消重载时，原确认框仍然有效。
 
-即使系统菜单已打开或正在用键盘移动窗口，关闭窗口或退出调用方也会终止任务。使用 Server 时，如果连接该窗口的客户端进程退出，Server 会清理对应的 Applet，原调用方可以继续运行。
+即使系统菜单已打开或正在用键盘移动窗口，关闭窗口或退出调用方也会终止任务。使用 Server 时，如果连接该窗口的客户端进程退出，Server 会清理对应的管道任务，原调用方可以继续运行。
 
 程序退出时窗口自动关闭，调用方取得程序的退出状态。关闭窗口或退出调用方会结束该任务，其他托管窗口继续运行。
 
@@ -362,7 +370,7 @@ scrollback-end = "Control+End"
 maximize = "F11"
 ~~~
 
-运行 `.\zig-out\bin\termole.exe --config .\termole.toml`。可在文件名后追加 `-- powershell.exe -NoProfile` 覆盖默认 Shell。Applet 也可在 `applet` 前指定 `--config`。
+运行 `.\zig-out\bin\termole.exe --config .\termole.toml`。可在文件名后追加 `-- powershell.exe -NoProfile` 覆盖默认 Shell。
 
 用 `termole -h` 或 `termole --help` 查看命令行选项。用 `termole -v` 或 `termole --version` 将构建版本写到标准输出后退出。这些命令不加载用户配置或脚本。
 
@@ -408,7 +416,7 @@ termole.set("main.include", ["~/termole/base.toml", "D:/Themes/night.toml"]);
 
 通过 `[environment]` 为新会话和外部程序设置环境变量。变量名在 Windows 上不区分大小写，值为字符串，允许空字符串。用 `[main]` 下的 `term` 设置 `TERM`，未设置时继承宿主的值。
 
-Terminal 和 Applet 的新 ConPTY 会话默认设置 `COLORTERM=truecolor`，并把 `PWD` 设为启动工作目录的绝对路径。为避免程序误认外层终端，会话会移除继承的终端标识和控制通道变量，例如 `WT_SESSION`、`TERM_PROGRAM`、`KITTY_WINDOW_ID` 和 `WEZTERM_PANE`。显式的 `[environment]` 设置优先。脚本和管道通过标准流启动的外部程序沿用宿主环境和窗口配置。
+所有终端 的新 ConPTY 会话默认设置 `COLORTERM=truecolor`，并把 `PWD` 设为启动工作目录的绝对路径。为避免程序误认外层终端，会话会移除继承的终端标识和控制通道变量，例如 `WT_SESSION`、`TERM_PROGRAM`、`KITTY_WINDOW_ID` 和 `WEZTERM_PANE`。显式的 `[environment]` 设置优先。脚本和管道通过标准流启动的外部程序沿用宿主环境和窗口配置。
 
 ~~~toml
 [main]
@@ -419,9 +427,9 @@ PROJECT_LABEL = "项目 A"
 EDITOR = "notepad.exe"
 ~~~
 
-独立模式以 Termole 进程环境为基础，托管模式默认以 Server 进程环境为基础，使用 `-E` 时改用客户端环境。每次启动子进程时单独合并该窗口的设置。其他窗口和宿主自身的环境不变。配置重载不会修改已运行的 Shell 或 Applet。
+独立模式以 Termole 进程环境为基础，托管模式默认以 Server 进程环境为基础，使用 `-E` 时改用客户端环境。每次启动子进程时单独合并该窗口的设置。其他窗口和宿主自身的环境不变。配置重载不会修改已运行的 Shell 或管道任务。
 
-脚本可以调用 `termole.set("environment.PROJECT_LABEL", "项目 B")` 覆盖设置。同一回调中随后调用的 `termole.run` 和 `termole.openApplet` 会使用新值。管道动作、铃声命令和正则启动命令也使用当前窗口的环境设置。
+脚本可以调用 `termole.set("environment.PROJECT_LABEL", "项目 B")` 覆盖设置。同一回调中随后调用的 `termole.run` 会使用新值。管道动作、铃声命令和正则启动命令也使用当前窗口的环境设置。
 
 终端可显示子进程输出的 Sixel 图像。`[tweak]` 下的 `sixel` 默认为 `true`，关闭后会清除已显示的图像。`[colors]` 下的 `sixel0` 到 `sixel15` 设置初始调色板。不透明图像的空白像素优先使用显式配置的背景色，否则使用建立图像时的 0 号颜色。透明模式（P2=1）保留下层内容。单条图像序列最多 8 MiB，单边最多 10000 像素。每个会话最多保留 256 张图像，共计最多 16777216 像素，超过容量时优先移除最早的图像。
 
@@ -431,17 +439,17 @@ Sixel 默认从当前光标绘制，跨越滚动区底部时向上滚动。绘�
 
 ### 新窗口和启动配置
 
-按 Ctrl+Shift+N 打开新终端。新窗口重新读取相同的配置和脚本，启动配置中的 Shell，不会重跑原窗口命令或 Applet 任务。独立模式创建新进程，托管模式连接原 Server。关闭原窗口不影响新会话。
+按 Ctrl+Shift+N 打开新终端。新窗口重新读取相同的配置和脚本，启动配置中的 Shell，不会重跑原窗口命令或管道任务。独立模式创建新进程，托管模式连接原 Server。关闭原窗口不影响新会话。
 
 如果 Shell 用 OSC 7 报告了可访问的本机目录，例如 `file:///D:/Projects/my%20app`，新窗口优先从该目录启动。主机名可留空、写 `localhost` 或本机计算机名。没有有效报告时，沿用原来的工作目录启动参数和配置。
 
-新会话默认继承调用方的工作目录。可在 `[main]` 下设置 `working-directory = 'D:\Projects'`，也可在脚本中调用 `termole.set('main.working-directory', 'src')`。命令行参数 `--working-directory DIR`（简写 `-D DIR`）优先级最高，放在 `applet` 或 `--` 之前。相对路径以启动 Termole 时的工作目录为基准。重载不会改变已有会话的工作目录。 托管窗口在脚本回调中修改 `main.working-directory` 时，相对路径始终以客户端启动目录为基准。同一回调中随后调用的 `termole.run` 和 `termole.openApplet` 会使用新目录，已经运行的程序不受影响。
+新会话默认继承调用方的工作目录。可在 `[main]` 下设置 `working-directory = 'D:\Projects'`，也可在脚本中调用 `termole.set('main.working-directory', 'src')`。命令行参数 `--working-directory DIR`（简写 `-D DIR`）优先级最高，放在 `-e` 或 `--` 之前。相对路径以启动 Termole 时的工作目录为基准。重载不会改变已有会话的工作目录。 托管窗口在脚本回调中修改 `main.working-directory` 时，相对路径始终以客户端启动目录为基准。同一回调中随后调用的 `termole.run` 会使用新目录，已经运行的程序不受影响。
 
 保存修改后按 Ctrl+Shift+F5，或从窗口系统菜单选择 Reload config。字体、调色板、默认颜色、选区颜色、滚轮倍率和快捷键随重载更新，当前 Shell 和会话继续运行。配置解析或校验失败时保留原设置，诊断写入标准错误。
 
 Zig 版也支持从另一个终端执行 `termole reload PID`。请将 `PID` 换成目标独立窗口的 `termole.exe` 进程号，可在任务管理器的“详细信息”中查看。目标窗口会重新读取启动时指定的配置和脚本。成功返回 0，找不到目标、未指定配置源或加载失败返回 1，参数错误返回 2。等待超过 5 秒时调用方无法确认结果，目标窗口仍可能完成重载。
 
-普通终端默认打开 80 列、24 行的窗口，Applet 默认使用 80 列、16 行。两者都可通过配置、脚本或 `-W`、`-w` 指定初始尺寸。`[main]` 中的 `initial-window-size-chars` 指定列数和行数，也可换成 `initial-window-size-pixels = "960x540"` 指定客户区宽高，两项不能同时使用。像素尺寸以 96 DPI 为基准，随显示器缩放，包含内边距，不含系统边框和标题栏。重载不会调整现有窗口的初始尺寸。
+所有终端默认使用 80 列、24 行，包括带 `--pipe` 的窗口。可通过配置、脚本或 `-W`、`-w` 指定初始尺寸。`[main]` 中的 `initial-window-size-chars` 指定列数和行数，也可换成 `initial-window-size-pixels = "960x540"` 指定客户区宽高，两项不能同时使用。像素尺寸以 96 DPI 为基准，随显示器缩放，包含内边距，不含系统边框和标题栏。重载不会调整现有窗口的初始尺寸。
 
 Windows 11 原生窗口支持以下 `[csd]` 设置。颜色使用六位 RGB，分别请求设置标题栏背景、标题栏文字和窗口边框。按钮图标和悬停效果由系统绘制。省略颜色时沿用系统默认值，重载时移除颜色设置可恢复默认值。双击标题栏默认会切换最大化状态，设为 `false` 后仍可使用最大化按钮。
 
@@ -475,7 +483,7 @@ button-close-color = "a83242"
 
 已验证配置解析、字体回退、自绘标题栏离屏像素、按钮命中范围和移出取消操作。实际桌面外观及拖动仍待验收。
 
-命令行可在 `applet` 或 `--` 前使用 `-W 100x30`（`--window-size-chars`）或 `-w 960x540`（`--window-size-pixels`）覆盖文件和脚本设置。大小写有区别。
+命令行可在 `-e` 或 `--` 前使用 `-W 100x30`（`--window-size-chars`）或 `-w 960x540`（`--window-size-pixels`）覆盖文件和脚本设置。大小写有区别。
 
 `-f`（`--font`）、`-t`（`--term`）和 `-T`（`--title`）分别设置字体、子进程的 `TERM` 和初始标题。这些选项优先于同名的 `-o` 设置。要阻止程序更改标题，可加上 `-o locked-title=yes`。
 
@@ -483,17 +491,17 @@ button-close-color = "a83242"
 
 终端程序可发送 `OSC 176 ; Termole.Work ST` 临时覆盖当前窗口的分组标识。覆盖保留到程序发送 `OSC 176 ; ST` 或终端硬复位，随后恢复最近一次成功加载的配置值。无效标识和 `?` 查询会被忽略。由于终端输出可以改变分组，请勿用它判断程序身份。
 
-普通终端可直接在选项后写程序名和参数，例如 `termole -T "Build log" zig build` 或 `termole --client PID cmd.exe /d /c dir`。程序名之后的参数原样交给子进程。程序名为 `applet`、`reload` 或以 `-` 开头时，请用 `--` 或 `-e` 明确程序名。Applet 仍使用 `applet [--stderr] -- PROGRAM`。
+普通终端可直接在选项后写程序名和参数，例如 `termole -T "Build log" zig build` 或 `termole --client PID cmd.exe /d /c dir`。程序名之后的参数原样交给子进程。程序名为 `reload` 或以 `-` 开头时，请用 `--` 或 `-e` 明确程序名。
 
-普通终端可用 `-e` 代替 `--` 引出命令。例如 `termole -H -T "Build log" -e zig build` 会在构建结束后保留窗口，关窗时返回构建进程的退出码。`-H`（`--hold`）也适用于 `--client PID` 启动的普通终端。Applet 必须随任务退出，使用该选项会返回参数错误。
+普通终端可用 `-e` 代替 `--` 引出命令。例如 `termole -H -T "Build log" -e zig build` 会在构建结束后保留窗口，关窗时返回构建进程的退出码。`-H`（`--hold`）也适用于 `--client PID` 启动的普通终端。管道窗口随程序退出关闭，使用该选项会返回参数错误。
 
-`-L`（`--login-shell`）或 `[main]` 下的 `login-shell = true` 会给普通终端启动的程序名（`argv[0]`）加上 `-` 前缀，后续参数保持原样。该选项也作用于 `--` 或 `-e` 后指定的程序。只有识别这种约定的 Shell 才会进入登录模式。可执行文件路径包含空格时，请用双引号括起路径。默认关闭，不影响 Applet。
+`-L`（`--login-shell`）或 `[main]` 下的 `login-shell = true` 会给普通终端启动的程序名（`argv[0]`）加上 `-` 前缀，后续参数保持原样。该选项也作用于 `--` 或 `-e` 后指定的程序。只有识别这种约定的 Shell 才会进入登录模式。可执行文件路径包含空格时，请用双引号括起路径。默认关闭，不影响管道任务。
 
 `-d`（`--log-level`）控制 Termole 写入调用方 `stderr` 的日志。默认 `warning` 包含警告和错误，`info` 还会报告配置检查成功和会话启动，`error` 只保留错误，`none` 关闭日志。参数用法错误仍会显示帮助。`--log-colorize=auto` 仅在 `stderr` 已启用虚拟终端处理且调用方的 `NO_COLOR` 环境变量未设置或为空时着色，`-lalways` 强制着色，`-lnever` 关闭着色。单独使用 `-l` 等同于 `auto`。
 
-当调用方用管道接收 `stderr` 时，Termole 在后台写入自身的日志。请持续读取管道。待写日志达到 256 KiB 后，放不下的新日志会被丢弃。退出时最多等待 250 毫秒排空队列，随后取消未完成的写入。这些限制不作用于 Applet 子程序的标准流。
+当调用方用管道接收 `stderr` 时，Termole 在后台写入自身的日志。请持续读取管道。待写日志达到 256 KiB 后，放不下的新日志会被丢弃。退出时最多等待 250 毫秒排空队列，随后取消未完成的写入。这些限制不作用于 管道子程序的标准流。
 
-每个 `--client PID` 请求独立设置日志。日志选项不改变退出码、结果流或 Applet `--stderr` 转发的子进程输出。Windows 版只使用标准错误流，Server 接受 `-S`（`--log-no-syslog`）。
+每个 `--client PID` 请求独立设置日志。日志选项不改变退出码、结果流或 `--pipe --stderr` 转发的子进程输出。Windows 版只使用标准错误流，Server 接受 `-S`（`--log-no-syslog`）。
 
 `initial-window-mode` 支持 `windowed`（默认）、`maximized` 和 `fullscreen`。命令行用 `-m`（`--maximized`）最大化启动，用 `-F`（`--fullscreen`）全屏启动，同时指定时取最后一个。按 Ctrl+Shift+F11 切换全屏，退出后恢复之前的窗口位置和大小，或恢复最大化状态。重载启动模式不会改变当前窗口。
 
@@ -557,7 +565,7 @@ font-bold-italic = "Courier New:size=13:weight=bold:slant=italic"
 
 用 `[tweak]` 的 `render-timer` 查看每帧的 CPU 绘制耗时。`"osd"` 在右上角显示微秒数，`"log"` 写入调用方的 `stderr`，`"both"` 同时启用两者。默认值 `"none"` 关闭计时。热重载即可切换。计时从处理重绘开始，到网格和回滚指示器绘制命令发出为止，不包括 GPU 完成绘制和等待显示器刷新。计时本身不会触发额外重绘。
 
-托管窗口的日志由对应的 `--client` 输出。Applet 的 `stdout` 保留给程序结果。启用日志并通过管道捕获 `stderr` 时，请持续读取，避免管道写满阻塞窗口。
+托管窗口的日志由对应的 `--client` 输出。管道任务的 `stdout` 保留给程序结果。启用日志并通过管道捕获 `stderr` 时，请持续读取，避免管道写满阻塞窗口。
 
 程序分多次写入画面时，`[tweak]` 中的 `delayed-render-lower` 指定停写多久后请求绘制，默认 0.5 毫秒。持续输出时，`delayed-render-upper` 从这批输出的第一次写入开始计时，默认约 8.33 毫秒，到期即请求绘制。两项均以整数纳秒配置，取值为 0 到 16666666。任一项为 0 即关闭合并，否则下限必须小于上限。Windows 计时器按 100 纳秒向上取整，实际显示时间还受线程调度和刷新率影响。程序主动开启同步输出时，仍遵循 DEC 2026 的暂停和恢复规则。
 
@@ -807,7 +815,7 @@ const timer = setInterval(() => {
 
 每个脚本环境只执行自己的微任务。若同步回调或 Promise 链超时，Termole 会丢弃该环境中尚未执行的微任务，其他窗口和后续定时器可以继续运行。重载成功会清除旧脚本的定时器和监听器，重载失败则保留它们。初始化时不要用顶层 `await` 等待定时器，窗口消息循环会在初始化完成后才开始处理回调。
 
-`termole.send`、`termole.writeFile`、`termole.run` 和 `termole.writeApplet` 的字符串数据按 UTF-8 编码。字符串包含未配对的 UTF-16 代理项时，调用会在写入前抛出 `TypeError`。传送任意字节请使用 `ArrayBuffer` 或类型化数组。
+`termole.send`、`termole.writeFile`、`termole.run` 和 `termole.writeTask` 的字符串数据按 UTF-8 编码。字符串包含未配对的 UTF-16 代理项时，调用会在写入前抛出 `TypeError`。传送任意字节请使用 `ArrayBuffer` 或类型化数组。
 
 `termole.on(name, callback)` 注册监听器并返回编号，`termole.off(id)` 注销监听器并取消它尚未执行的回调。窗口事件包括会话启动 `ready`、新脚本重载成功 `reload`、窗口获得或失去焦点 `focus` 和 `blur`、网格尺寸变化 `resize`、铃声 `bell`、通知请求 `notification` 和通知点击 `notificationClick`。事件对象包含 `type`、`cols` 和 `rows`。连续调整尺寸时，每个监听器只保留尚未处理的最新尺寸。
 
@@ -1017,11 +1025,11 @@ termole.bind("F10", () => {
 
 每个脚本环境最多同时运行 16 个任务。两条输出流各限 4 MiB，超限会终止任务并返回 `OutputTooLarge`，此时输出可能不完整。主进程结束时，任务内仍在运行的子进程也会结束。
 
-`termole.cancelProcess(id)` 取消任务并跳过完成回调，成功返回 `true`，找不到任务返回 `false`。关闭窗口或成功替换脚本环境时，旧环境的后台任务也会取消。终端中运行的 Shell 和 Applet 会话不受脚本重载影响。
+`termole.cancelProcess(id)` 取消任务并跳过完成回调，成功返回 `true`，找不到任务返回 `false`。关闭窗口或成功替换脚本环境时，旧环境的后台任务也会取消。终端中运行的 Shell 和管道任务不受脚本重载影响。
 
-### 从脚本打开 Applet
+### 从脚本启动管道任务
 
-在会话回调中调用Zig 版接口 `termole.openApplet(command, callback)`，可在独立的交互窗口中运行 Windows 命令行。它通过当前程序的 `applet` 入口启动，采用当前配置的工作目录。Server 模式下，新窗口由同一 Server 托管。返回值是脚本任务编号，与 `termole.sessions()` 的会话编号分开使用。
+在会话回调中调用 `termole.run(command, {pipe: true}, callback)`，可在独立的交互窗口中运行 Windows 命令行。它用当前程序的 `--pipe` 参数启动，采用当前配置的工作目录。Server 模式下，新窗口由同一 Server 托管。返回值是脚本任务编号，与 `termole.sessions()` 的会话编号分开使用。
 
 下例先等子程序写出一个字节，再发送三个原始字节并结束输入。子程序读到 EOF 后回显输入，返回 37。
 
@@ -1029,11 +1037,11 @@ termole.bind("F10", () => {
 termole.bind("F8", () => {
     const command = 'powershell.exe -NoProfile -NonInteractive -Command "$o=[Console]::OpenStandardOutput();$o.WriteByte(1);[Console]::OpenStandardInput().CopyTo($o);exit 37"';
     let bytes = 0;
-    const id = termole.openApplet(command, result => {
+    const id = termole.run(command, {pipe: true}, result => {
         if (result.error) throw Error(result.error);
         if (!bytes && result.stdout.byteLength) {
-            termole.writeApplet(id, new Uint8Array([0, 128, 255]));
-            termole.endApplet(id);
+            termole.writeTask(id, new Uint8Array([0, 128, 255]));
+            termole.endTask(id);
         }
         bytes += result.stdout.byteLength;
         if (result.done) {
@@ -1044,13 +1052,13 @@ termole.bind("F8", () => {
 });
 ~~~
 
-- `termole.writeApplet(id, data)` 接受字符串、ArrayBuffer 或类型化数组。每次最多 4 MiB，返回 `true` 表示已复制并安排写入。上一次写入尚未完成时返回 `false`，本次数据未接收，可稍后用定时器重试。
-- 连续发送多块数据时，可用 `termole.writeApplet(id, data, true)` 请求一次写入完成通知。返回 `true` 后，等到 Applet 回调收到 `result.writeComplete === true` 再提交下一块。写入完成表示本次管道写操作已结束，子程序可能还没读完。请先检查 `result.error` 和 `result.done`。通知可与输出或退出状态一起到达，子程序没有输出时也会触发回调。
-- 若同一次轮询发现客户端已退出且写入完成，`writeComplete` 会随 `done=true` 的最终回调一起送达。即使上一次回调中 `done=false`，客户端也可能在下一次写入前退出。此时对仍有任务记录的 Applet 调用 `writeApplet` 会抛出包含 `InputClosed` 的异常，包括写入空数据。
-- `termole.endApplet(id)` 让已接收的写入完成后发送 EOF。此后仍可交互和读取输出，再次写入会抛出异常。
-- 回调的 `stdout` 和 `stderr` 是本次新增的原始字节，分块边界与行或字符无关。默认程序诊断显示在 Applet 窗口。使用 `termole.openApplet(command, true, callback)` 可将程序诊断也送到回调的 `stderr`。Termole 自身的诊断始终走 `stderr`。
+- `termole.writeTask(id, data)` 接受字符串、ArrayBuffer 或类型化数组。每次最多 4 MiB，返回 `true` 表示已复制并安排写入。上一次写入尚未完成时返回 `false`，本次数据未接收，可稍后用定时器重试。
+- 连续发送多块数据时，可用 `termole.writeTask(id, data, true)` 请求一次写入完成通知。返回 `true` 后，等到管道任务回调收到 `result.writeComplete === true` 再提交下一块。写入完成表示本次管道写操作已结束，子程序可能还没读完。请先检查 `result.error` 和 `result.done`。通知可与输出或退出状态一起到达，子程序没有输出时也会触发回调。
+- 若同一次轮询发现客户端已退出且写入完成，`writeComplete` 会随 `done=true` 的最终回调一起送达。即使上一次回调中 `done=false`，客户端也可能在下一次写入前退出。此时对仍有任务记录的管道任务调用 `writeTask` 会抛出包含 `InputClosed` 的异常，包括写入空数据。
+- `termole.endTask(id)` 让已接收的写入完成后发送 EOF。此后仍可交互和读取输出，再次写入会抛出异常。
+- 回调的 `stdout` 和 `stderr` 是本次新增的原始字节，分块边界与行或字符无关。默认程序诊断显示在 管道窗口。使用 `termole.run(command, {pipe: true, stderr: true}, callback)` 可将程序诊断也送到回调的 `stderr`。Termole 自身的诊断始终走 `stderr`。
 - 输出到达时 `done` 为 `false`。最终回调的 `done` 为 `true`，通过 `code` 和 `error` 查看退出状态与通道错误。启动 CLI 本身失败会同步抛出异常。
-- 与 `termole.run` 共用 16 个任务名额。`termole.cancelProcess(id)` 或关闭发起窗口会取消该脚本发起的 Applet，不再回调。
+- 与普通后台进程共用 16 个任务名额。`termole.cancelProcess(id)` 或关闭发起窗口会取消该脚本发起的管道任务，不再回调。
 
 以下示例分两次发送数据。子程序在 EOF 后才返回总字节数，脚本无需轮询。
 
@@ -1059,7 +1067,7 @@ termole.bind("F9", () => {
     const command = 'powershell.exe -NoProfile -NonInteractive -Command "$m=New-Object IO.MemoryStream;[Console]::OpenStandardInput().CopyTo($m);[Console]::Write($m.Length)"';
     const chunks = [new Uint8Array(262144), new Uint8Array(262144)];
     let output = "";
-    const id = termole.openApplet(command, result => {
+    const id = termole.run(command, {pipe: true}, result => {
         if (result.error) throw Error(result.error);
         output += String.fromCharCode(...new Uint8Array(result.stdout));
         if (result.done) {
@@ -1069,37 +1077,37 @@ termole.bind("F9", () => {
         }
     });
     function sendNext() {
-        if (chunks.length === 0) termole.endApplet(id);
-        else if (!termole.writeApplet(id, chunks.shift(), true)) throw Error("input busy");
+        if (chunks.length === 0) termole.endTask(id);
+        else if (!termole.writeTask(id, chunks.shift(), true)) throw Error("input busy");
     }
     sendNext();
 });
 ~~~
 
-重载失败时原回调继续工作。重载成功时保留 Applet 进程、输入通道和任务编号，移除旧回调。任务编号在同一脚本运行时内不重复，只有发起窗口可以用它操作对应的字节流。
+重载失败时原回调继续工作。重载成功时保留管道任务进程、输入通道和任务编号，移除旧回调。任务编号在同一脚本运行时内不重复，只有发起窗口可以用它操作对应的字节流。
 
-用 `termole.applets()` 查询当前窗口发起的活动任务，在 `reload` 事件中同步调用 `termole.attachApplet(id, callback)` 接收后续数据。没有绑定回调时，宿主会继续读取并丢弃输出，以免子程序因管道写满而阻塞。已读取的数据不会重放。
+用 `termole.pipeTasks()` 查询当前窗口发起的活动任务，在 `reload` 事件中同步调用 `termole.attachTask(id, callback)` 接收后续数据。没有绑定回调时，宿主会继续读取并丢弃输出，以免子程序因管道写满而阻塞。已读取的数据不会重放。
 
 ~~~js
 termole.on("reload", () => {
-    for (const id of termole.applets()) {
-        termole.attachApplet(id, result => {
-            if (result.done) termole.set("main.title", "Applet " + id + " exit " + result.code);
+    for (const id of termole.pipeTasks()) {
+        termole.attachTask(id, result => {
+            if (result.done) termole.set("main.title", "Pipe " + id + " exit " + result.code);
         });
     }
 });
 ~~~
 
-### 试用 Zig 版 Applet 数据通道
+### 测试终端双向管道
 
 以下Zig 版命令将输入交给外部 PowerShell 进程。输出应为 `hello`，随后显示退出码 `37`。
 
 ~~~powershell
-"hello" | .\zig-out\bin\termole.exe applet --stderr -- powershell.exe -NoProfile -NonInteractive -Command '[Console]::Write([Console]::ReadLine()); exit 37'
+"hello" | .\zig-out\bin\termole.exe --pipe --stderr -e powershell.exe -NoProfile -NonInteractive -Command '[Console]::Write([Console]::ReadLine()); exit 37'
 $LASTEXITCODE
 ~~~
 
-`--stderr` 将外部程序的诊断传给调用方。省略时诊断进入 Applet 窗口。程序退出后窗口自动关闭。CLI 语法仍可能调整。
+`--stderr` 将外部程序的诊断传给调用方。省略时诊断进入管道窗口。程序退出后窗口自动关闭。
 
 ### 试用 Zig 版多窗口 Server
 
@@ -1119,7 +1127,7 @@ $server.Id
 
 ~~~powershell
 .\zig-out\bin\termole.exe --client 1234 -- pwsh.exe -NoProfile
-"hello" | .\zig-out\bin\termole.exe --client 1234 applet --stderr -- powershell.exe -NoProfile -NonInteractive -Command '[Console]::Write([Console]::ReadLine()); exit 37'
+"hello" | .\zig-out\bin\termole.exe --client 1234 --pipe --stderr -e powershell.exe -NoProfile -NonInteractive -Command '[Console]::Write([Console]::ReadLine()); exit 37'
 ~~~
 
 `--client PID` 放在其他选项之前。相对配置路径和初始工作目录以客户端目录为基准。默认使用 Server 环境，客户端等待任务结束，关闭客户端会结束对应任务。所有窗口关闭后 Server 仍在运行，可回到启动它的 PowerShell 中执行 `Stop-Process -Id $server.Id`。
@@ -1127,11 +1135,11 @@ $server.Id
 当前源码新增两个客户端选项。请使用同一构建的客户端和 Server。
 
 - `-E`（`--client-environment`）让本次窗口的子进程以调用方环境为基础，保留终端默认处理和配置、脚本的显式覆盖。环境快照最多 1,048,576 个 UTF-16 码元，可能包含敏感变量。仅对可信的本机 Server 使用。
-- `-N`（`--no-wait`）在普通终端启动成功后返回 0，窗口继续运行，启动失败仍报错。此时无法取得子进程最终退出码。Applet 不接受此选项。
+- `-N`（`--no-wait`）在普通终端启动成功后返回 0，窗口继续运行，启动失败仍报错。此时无法取得子进程最终退出码。管道任务不接受此选项。
 
 例如 `termole --client $server.Id -E -N -- cmd.exe` 使用当前 PowerShell 的环境打开命令提示符，并在启动后把控制权交还给 PowerShell。
 
-使用 `termole reload PID` 重载 Server 时，`PID` 为 Server 的进程号。Termole 跳过没有配置来源的窗口，逐窗读取配置、执行入口脚本并校验设置。提交前会为变更的字体和布局创建渲染资源，测量字符网格，并检查新脚本环境能否接管正在运行的 Applet。已准备好的窗口暂停执行旧脚本回调，终端输入输出继续。取消重载后恢复处理排队的回调，提交成功后丢弃旧回调。任一窗口准备失败，所有窗口继续使用原配置和脚本，共享数据也会保留。脚本已经产生的文件写入等外部副作用无法撤销。
+使用 `termole reload PID` 重载 Server 时，`PID` 为 Server 的进程号。Termole 跳过没有配置来源的窗口，逐窗读取配置、执行入口脚本并校验设置。提交前会为变更的字体和布局创建渲染资源，测量字符网格，并检查新脚本环境能否接管正在运行的管道任务。已准备好的窗口暂停执行旧脚本回调，终端输入输出继续。取消重载后恢复处理排队的回调，提交成功后丢弃旧回调。任一窗口准备失败，所有窗口继续使用原配置和脚本，共享数据也会保留。脚本已经产生的文件写入等外部副作用无法撤销。
 
 全部加载成功后，Termole 逐窗应用新设置。若在应用阶段遇到窗口退出、超时或系统资源错误，已经应用的窗口可能保留新设置。
 
@@ -1154,7 +1162,7 @@ termole.on("ready", () => {
 
 ### 从脚本管理同一宿主中的会话
 
-在事件、定时器或快捷键回调里调用 `termole.sessions()`，可以列出同一进程中的活动会话，包括未加载脚本的窗口。每条记录包含数字编号 `id`、是否为当前窗口 `current` 和是否为 Applet `applet`。编号在进程内不重复，关闭后失效。独立运行时只能看到当前会话。
+在事件、定时器或快捷键回调里调用 `termole.sessions()`，可以列出同一进程中的活动会话，包括未加载脚本的窗口。每条记录包含数字编号 `id`、是否为当前窗口 `current` 和是否启用了管道 `pipe`。编号在进程内不重复，关闭后失效。独立运行时只能看到当前会话。
 
 Zig 版接口 `termole.sessionInfo()` 返回当前会话的状态快照，传入编号可查询同进程的其他会话。无效或已关闭的编号会抛出异常。快照包含 `id`、网格尺寸 `cols` 和 `rows`、是否处于备用屏幕 `alternateScreen`、终端可见性 `visible`，以及程序报告的标题 `title` 和 OSC 7 目录 `directoryUri`。后两项缺失时为 `null`。标题可能与窗口实际显示的标题不同。目录保留原始 URI，可能指向远程主机。两项均来自终端输出，请勿直接拼入命令行。
 
@@ -1164,7 +1172,7 @@ Zig 版接口 `termole.sessionInfo()` 返回当前会话的状态快照，传入
 termole.set("main.locked-title", true);
 termole.bind("F8", () => {
   const failed = termole.sessions()
-    .filter(s => !s.current && !s.applet)
+    .filter(s => !s.current && !s.pipe)
     .filter(s => termole.text("visible", s.id).includes("Build failed"));
   termole.set("main.title", failed.length
     ? "Build failed in " + failed.map(s => s.id).join(", ")
@@ -1198,7 +1206,7 @@ termole.bind("F9", () => termole.setWindowMode("windowed"));
 | --- | --- | --- |
 | Terminal | 用户打开终端 | 在窗口中输入命令，查看 Shell 或 TUI 的输出 |
 | Pipe | 用户触发终端快捷键 | 把终端文本单向发送给外部命令，例如用编辑器打开选中的路径 |
-| Applet | 脚本或桌面程序 | 调用方向 TUI 发送数据，用户在独立窗口交互，结果返回调用方 |
+| `--pipe` | 脚本或桌面程序 | 调用方向 TUI 发送数据，用户在独立窗口交互，结果返回调用方 |
 
 例如，PowerShell 可以把文件名交给 fzf。Termole 提供交互窗口，fzf 负责搜索和选择。选定文件后，PowerShell 拿到路径，可以继续打开编辑器或执行其他操作。
 
@@ -1235,6 +1243,6 @@ $env:PATH = "$env:MINGW_PREFIX/bin;$env:PATH"
 
 ## Zig 版方向
 
-新版默认独立运行，也可由 Server 托管多个单终端窗口。Terminal 和 Applet 共享 libghostty-vt 与 Windows 原生渲染。常用设置通过 TOML 调整，深度定制可启用 QuickJS，使用 JavaScript 控制窗口、会话和交互行为。
+新版默认独立运行，也可由 Server 托管多个单终端窗口。所有终端 共享 libghostty-vt 与 Windows 原生渲染。常用设置通过 TOML 调整，深度定制可启用 QuickJS，使用 JavaScript 控制窗口、会话和交互行为。
 
-[设计与验收标准](https://github.com/Coh1e/termole/blob/v0.2.2/docs/design/README.md) · [开发与验证规则](https://github.com/Coh1e/termole/blob/v0.2.2/AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+[设计与验收标准](https://github.com/Coh1e/termole/blob/v0.2.3/docs/design/README.md) · [开发与验证规则](https://github.com/Coh1e/termole/blob/v0.2.3/AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

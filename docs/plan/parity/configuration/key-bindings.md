@@ -14,4 +14,4 @@
 | 1458 `prompt-prev`、1462 `prompt-next` | 前后提示符 | window:exercisePromptKeys / hosted:--modified-key-probe | 主屏幕跳过续行，首尾钳制。备用屏幕普通输入转交默认键及重绑键，切回后恢复跳转 |
 | 1466 `unicode-input` | Unicode 输入 | window:UnicodeInput / hosted:--modified-key-probe | 默认快捷键、六位限制、退格、空值、非法码点、取消和两种提交键已验 |
 | 1492 `color-theme-switch-dark`、`color-theme-switch-light`、`color-theme-toggle` | 主题切换 | window:exerciseThemeColors | WARP 像素核对重复指定深浅主题与双向切换 |
-| 1511 `quit` | 退出 | hosted:checkSpawnKeys / checkLaunchGeometry | F8 退出子窗口后原窗口仍在，独立与托管模式均已验。Terminal、Applet 均验证关闭 |
+| 1511 `quit` | 退出 | hosted:checkSpawnKeys / checkLaunchGeometry | F8 退出子窗口后原窗口仍在，独立与托管模式均已验。普通及管道会话均验证关闭 |

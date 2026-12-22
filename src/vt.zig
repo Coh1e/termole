@@ -3,6 +3,23 @@ const c = @import("ghostty");
 pub const grid = @import("grid.zig");
 pub const Mouse = @import("mouse.zig");
 
+test "growing a scrolled ConPTY grid keeps the prompt at its active row" {
+    var term = try Terminal.init(80, 24);
+    defer term.deinit();
+    for (0..26) |_| term.write("history\r\n");
+    for (0..23) |_| term.write("listing\r\n");
+    term.write("cmd>");
+    try term.resize(210, 50, 8, 18);
+    term.write("\x1b[24;5Hls");
+    const visible = try term.text(std.testing.allocator, .visible);
+    defer std.testing.allocator.free(visible);
+    try std.testing.expect(std.mem.indexOf(u8, visible, "cmd>ls") != null);
+    try std.testing.expect(std.mem.indexOf(u8, visible, "history") == null);
+    const all = try term.text(std.testing.allocator, .scrollback);
+    defer std.testing.allocator.free(all);
+    try std.testing.expect(std.mem.startsWith(u8, all, "history"));
+}
+
 test "XTSMGRAPHICS reports and enforces per-terminal limits across read boundaries" {
     var term = try Terminal.init(80, 24);
     defer term.deinit();
@@ -991,7 +1008,10 @@ pub const Terminal = struct {
         output.* = .{ .geometry = .{ .rows = rows, .columns = cols } };
         const clusters = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_GRAPHEME_CLUSTER, .value = true };
         const reverse_wrap = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_REVERSE_WRAP, .value = true };
+        // ConPTY addresses rows from the old screen top when the grid grows.
+        const pull_scrollback = false;
         if (c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_USERDATA, output) != c.GHOSTTY_SUCCESS or
+            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK, &pull_scrollback) != c.GHOSTTY_SUCCESS or
             c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &clusters) != c.GHOSTTY_SUCCESS or
             c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &reverse_wrap) != c.GHOSTTY_SUCCESS or
             c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, @ptrCast(&Output.titleChanged)) != c.GHOSTTY_SUCCESS or
@@ -9318,16 +9338,16 @@ test "alternate screen and independent sessions preserve primary text" {
     const a = std.testing.allocator;
     var terminal = try Terminal.init(8, 2);
     defer terminal.deinit();
-    var applet = try Terminal.init(8, 2);
-    defer applet.deinit();
+    var pipe = try Terminal.init(8, 2);
+    defer pipe.deinit();
     terminal.write("primary\x1b[?1049h\x1b[Htui");
-    applet.write("separate");
+    pipe.write("separate");
     const alt = try terminal.text(a, .visible);
     defer a.free(alt);
     terminal.write("\x1b[?1049l");
     const primary = try terminal.text(a, .visible);
     defer a.free(primary);
-    const other = try applet.text(a, .visible);
+    const other = try pipe.text(a, .visible);
     defer a.free(other);
     try std.testing.expectEqualStrings("tui", alt);
     try std.testing.expectEqualStrings("primary", primary);

@@ -222,8 +222,8 @@ pub fn build(b: *std.Build) void {
             \\termole.on("ready", () => {
             \\  const sessions = termole.sessions();
             \\  if (sessions.length !== 3 || sessions.filter(s => s.current).length !== 1) throw Error();
-            \\  const shell = sessions.find(s => !s.current && !s.applet).id;
-            \\  const applet = sessions.find(s => s.applet).id;
+            \\  const shell = sessions.find(s => !s.current && !s.pipe).id;
+            \\  const pipe = sessions.find(s => s.pipe).id;
             \\  for (const s of sessions) {
             \\    const info = s.current ? termole.sessionInfo() : termole.sessionInfo(s.id);
             \\    if (info.id !== s.id || !info.cols || !info.rows || typeof info.visible !== "boolean") throw Error("session snapshot");
@@ -275,11 +275,11 @@ pub fn build(b: *std.Build) void {
             \\      phase = 5;
             \\    } else if (phase === 5) {
             \\      const child = termole.sessions().find(s => !sessions.some(old => old.id === s.id));
-            \\      if (!child || child.applet || !termole.text("visible", child.id).includes("from peer/" + expectedDirs[launch])) return;
+            \\      if (!child || child.pipe || !termole.text("visible", child.id).includes("from peer/" + expectedDirs[launch])) return;
             \\      previousChild = child.id;
             \\      termole.closeSession(child.id);
             \\      if (++launch === expectedDirs.length) {
-            \\        termole.closeSession(applet);
+            \\        termole.closeSession(pipe);
             \\        phase = 3;
             \\        return;
             \\      }
@@ -292,9 +292,9 @@ pub fn build(b: *std.Build) void {
             \\      if (!uri?.endsWith("/tests") || !uri.startsWith(launch === 1 ? "file:///" : "file://remote.invalid/")) return;
             \\      termole.openTerminal(probe, shell);
             \\      phase = 5;
-            \\    } else if (phase === 3 && !termole.sessions().some(s => s.id === applet)) {
+            \\    } else if (phase === 3 && !termole.sessions().some(s => s.id === pipe)) {
             \\      clearInterval(timer);
-            \\      try { termole.send("exit 99\r", applet); } catch {
+            \\      try { termole.send("exit 99\r", pipe); } catch {
             \\        termole.send("exit 43\r", shell);
             \\        termole.send("powershell.exe -NoProfile -Command [Console]::Write([char]7)\r");
             \\      }
@@ -366,7 +366,7 @@ pub fn build(b: *std.Build) void {
         step.expectStdOutEqual("");
         step.expectStdErrEqual("");
     }
-    b.step("test-hosted", "Run Server, Applet and Pipe integration checks without pixel capture").dependOn(&hosted_io.step);
+    b.step("test-hosted", "Run Server, redirected streams and text pipe integration checks without pixel capture").dependOn(&hosted_io.step);
     test_step.dependOn(&hosted_check.step);
     test_step.dependOn(&hosted_io.step);
     for ([_][]const u8{ "winhttp", "ws2_32", "user32", "imm32", "ole32", "advapi32", "shell32", "d2d1", "dwrite", "d3d11", "dxguid", "shcore", "dwmapi", "gdi32" }) |lib| app.root_module.linkSystemLibrary(lib, .{});
@@ -424,7 +424,7 @@ pub fn build(b: *std.Build) void {
     banner.expectExitCode(0);
     b.step("test-notification", "Show a silent tray banner and verify OSC 99 status and close replies").dependOn(&banner.step);
     const cli = b.addRunArtifact(app);
-    cli.addArgs(&.{ "applet", "--stderr", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());[Console]::Error.Write('diag');exit 37" });
+    cli.addArgs(&.{ "--pipe", "--stderr", "-e", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());[Console]::Error.Write('diag');exit 37" });
     const payload = "\x00\xff\r\n\x80";
     cli.setStdIn(.{ .bytes = payload });
     cli.expectExitCode(37);
@@ -443,18 +443,22 @@ pub fn build(b: *std.Build) void {
         \\termole.on("ready", () => {
         \\  const timeout = setTimeout(() => termole.closeSession(termole.sessions().find(s => s.current).id), 15000);
         \\  const command = 'powershell.exe -NoProfile -NonInteractive -Command "$o=[Console]::OpenStandardOutput();$o.WriteByte(255);[Console]::OpenStandardInput().CopyTo($o);[Console]::Error.Write(\'diag\');exit 37"';
-        \\  const id = termole.openApplet(command, true, result => {
+        \\  for (const bad of [{pipe:false}, {pipe:true, stderr:1}]) {
+        \\    try { termole.run(command, bad, () => {}); throw Error("invalid pipe options accepted"); }
+        \\    catch (e) { if (!(e instanceof TypeError)) throw e; }
+        \\  }
+        \\  const id = termole.run(command, {pipe:true, stderr:true}, result => {
         \\    if (result.done || result.error || result.stdout.byteLength !== 1 || new Uint8Array(result.stdout)[0] !== 255)
         \\      throw Error("expected greeting before EOF");
-        \\    const other = termole.openApplet('powershell.exe -NoProfile -NonInteractive -Command "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());exit 41"', true, () => { throw Error("stale callback"); });
-        \\    if (!termole.writeApplet(other, String(other), true)) throw Error("identity write");
-        \\    termole.endApplet(other);
-        \\    try { termole.writeApplet(id, "bad\ud800", true); throw Error("accepted malformed string"); }
+        \\    const other = termole.run('powershell.exe -NoProfile -NonInteractive -Command "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());exit 41"', {pipe:true, stderr:true}, () => { throw Error("stale callback"); });
+        \\    if (!termole.writeTask(other, String(other), true)) throw Error("identity write");
+        \\    termole.endTask(other);
+        \\    try { termole.writeTask(id, "bad\ud800", true); throw Error("accepted malformed string"); }
         \\    catch (err) { if (!(err instanceof TypeError)) throw err; }
         \\    const data = new Uint8Array(196610);
         \\    data[1] = 128;
-        \\    if (!termole.writeApplet(id, data.subarray(1, -1), true)) throw Error("first write busy");
-        \\    if (termole.writeApplet(id, "early", true)) throw Error("missed backpressure");
+        \\    if (!termole.writeTask(id, data.subarray(1, -1), true)) throw Error("first write busy");
+        \\    if (termole.writeTask(id, "early", true)) throw Error("missed backpressure");
         \\    data.fill(255);
         \\    termole.reload();
         \\  });
@@ -463,11 +467,11 @@ pub fn build(b: *std.Build) void {
         \\  if (!(event.cols > 0 && event.rows > 0)) throw Error("missing reload dimensions");
         \\  // Sending the exit command does not confirm that the shell processed it.
         \\  setTimeout(() => termole.closeSession(termole.sessions().find(s => s.current).id), 15000);
-        \\  const ids = termole.applets();
+        \\  const ids = termole.pipeTasks();
         \\  if (ids.length === 1) {
         \\    const id = ids[0];
         \\    let received = 0, writes = 0, diag = "";
-        \\    termole.attachApplet(id, result => {
+        \\    termole.attachTask(id, result => {
         \\      if (result.error) throw Error(result.error);
         \\      if (result.writeComplete) writes++;
         \\      for (const b of new Uint8Array(result.stdout)) {
@@ -481,7 +485,7 @@ pub fn build(b: *std.Build) void {
         \\    });
         \\    return;
         \\  }
-        \\  if (ids.length !== 2 || ids[0] === ids[1]) throw Error("missing applet after reload");
+        \\  if (ids.length !== 2 || ids[0] === ids[1]) throw Error("missing pipe after reload");
         \\  let completed = 0, identity = "", identityWrites = 0;
         \\  function finish() {
         \\    if (++completed !== 2) return;
@@ -489,28 +493,28 @@ pub fn build(b: *std.Build) void {
         \\    const data = new Uint8Array(buffer, 2);
         \\    buffer.resize(262146);
         \\    for (let i = 0; i < data.length; i++) data[i] = (id + i) & 255;
-        \\    if (!termole.writeApplet(id, data, true)) throw Error("third write busy");
+        \\    if (!termole.writeTask(id, data, true)) throw Error("third write busy");
         \\    buffer.resize(0);
-        \\    termole.endApplet(id);
+        \\    termole.endTask(id);
         \\    let closed = false;
-        \\    try { termole.writeApplet(id, "bad"); } catch { closed = true; }
+        \\    try { termole.writeTask(id, "bad"); } catch { closed = true; }
         \\    if (!closed) throw Error("accepted input after EOF");
         \\    termole.reload();
         \\  }
-        \\  termole.attachApplet(ids[1], result => {
+        \\  termole.attachTask(ids[1], result => {
         \\    if (result.writeComplete) identityWrites++;
         \\    identity += String.fromCharCode(...new Uint8Array(result.stdout));
         \\    if (!result.done) return;
-        \\    if (result.error || result.code !== 41 || identity !== String(ids[1]) || identityWrites !== 1) throw Error("applet identity changed");
+        \\    if (result.error || result.code !== 41 || identity !== String(ids[1]) || identityWrites !== 1) throw Error("pipe identity changed");
         \\    finish();
         \\  });
         \\  const id = ids[0];
         \\  let received = 0, writes = 0;
-        \\  termole.attachApplet(id, result => {
+        \\  termole.attachTask(id, result => {
         \\    if (result.error || result.done || result.stderr.byteLength) throw Error("unexpected first reload result");
         \\    if (result.writeComplete) {
         \\      if (++writes === 1) {
-        \\        if (!termole.writeApplet(id, new Uint8Array(131072), true)) throw Error("second write busy");
+        \\        if (!termole.writeTask(id, new Uint8Array(131072), true)) throw Error("second write busy");
         \\      } else if (writes > 2) throw Error("duplicate completion");
         \\    }
         \\    for (const b of new Uint8Array(result.stdout)) {
@@ -524,9 +528,9 @@ pub fn build(b: *std.Build) void {
     scripted.expectStdOutEqual("");
     scripted.expectExitCode(0);
     test_step.dependOn(&scripted.step);
-    b.step("test-applet-reload", "Verify concurrent Applet streams, EOF and write completion across two reloads").dependOn(&scripted.step);
+    b.step("test-pipe-reload", "Verify concurrent Pipe streams, EOF and write completion across two reloads").dependOn(&scripted.step);
     const cwd = b.addRunArtifact(app);
-    cwd.addArgs(&.{ "--working-directory", "src", "applet", "--", "cmd.exe", "/d", "/q", "/c", "if exist session.zig (echo cwd-ok) else (exit 9)" });
+    cwd.addArgs(&.{ "--working-directory", "src", "--pipe", "cmd.exe", "/d", "/q", "/c", "if exist session.zig (echo cwd-ok) else (exit 9)" });
     cwd.setStdIn(.{ .bytes = "" });
     cwd.expectExitCode(0);
     cwd.expectStdOutEqual("cwd-ok\r\n");
@@ -577,14 +581,14 @@ pub fn build(b: *std.Build) void {
     layered.addFileArg(b.addWriteFiles().add("layer.toml", "[environment]\nTERMOLE_LAYER='file'\n"));
     layered.addArg("--script");
     layered.addFileArg(b.addWriteFiles().add("layer.js", "termole.set('environment.TERMOLE_LAYER','script');"));
-    layered.addArgs(&.{ "-o", "environment.TERMOLE_LAYER=first", "--override=environment.TERMOLE_LAYER=last=123", "applet", "--", "cmd.exe", "/d", "/q", "/c", "echo %TERMOLE_LAYER%" });
+    layered.addArgs(&.{ "-o", "environment.TERMOLE_LAYER=first", "--override=environment.TERMOLE_LAYER=last=123", "--pipe", "--", "cmd.exe", "/d", "/q", "/c", "echo %TERMOLE_LAYER%" });
     layered.setStdIn(.{ .bytes = "" });
     layered.expectExitCode(0);
     layered.expectStdOutEqual("last=123\r\n");
     layered.expectStdErrEqual("");
     test_step.dependOn(&layered.step);
     const aliases = b.addRunArtifact(app);
-    aliases.addArgs(&.{ "--term=cli-term", "-o", "term=generic", "-f", "Consolas:size=13", "--title=CLI test", "--app-id=Termole.Cli", "applet", "--", "cmd.exe", "/d", "/q", "/c", "echo %TERM%" });
+    aliases.addArgs(&.{ "--term=cli-term", "-o", "term=generic", "-f", "Consolas:size=13", "--title=CLI test", "--app-id=Termole.Cli", "--pipe", "--", "cmd.exe", "/d", "/q", "/c", "echo %TERM%" });
     aliases.setStdIn(.{ .bytes = "" });
     aliases.expectExitCode(0);
     aliases.expectStdOutEqual("cli-term\r\n");
@@ -631,7 +635,7 @@ pub fn build(b: *std.Build) void {
         const proportional = b.addRunArtifact(app);
         proportional.addArgs(&.{ "-f", if (font_case == .monospace) "Consolas:size=13" else "TermoleMissingFont, Arial, Consolas:size=13" });
         if (font_case == .quiet) proportional.addArgs(&.{ "-o", "tweak.font-monospace-warn=false" });
-        proportional.addArgs(&.{ "applet", "--", "cmd.exe", "/d", "/q", "/c", "echo font" });
+        proportional.addArgs(&.{ "--pipe", "--", "cmd.exe", "/d", "/q", "/c", "echo font" });
         proportional.setStdIn(.{ .bytes = "" });
         proportional.expectExitCode(0);
         proportional.expectStdOutEqual("font\r\n");
@@ -648,17 +652,17 @@ pub fn build(b: *std.Build) void {
     absent.expectStdErrEqual("termole: WindowNotFound\n");
     test_step.dependOn(&absent.step);
     const missing = b.addRunArtifact(app);
-    missing.addArgs(&.{ "applet", "--", "termole-missing-23934.exe" });
+    missing.addArgs(&.{ "--pipe", "--", "termole-missing-23934.exe" });
     missing.setStdIn(.{ .bytes = "unused" });
     missing.expectExitCode(1);
     missing.expectStdOutEqual("");
     missing.expectStdErrEqual("termole: SpawnFailed\n");
     test_step.dependOn(&missing.step);
     const invalid = b.addRunArtifact(app);
-    invalid.addArgs(&.{ "applet", "--" });
+    invalid.addArgs(&.{ "--pipe", "--" });
     invalid.expectExitCode(2);
     invalid.expectStdOutEqual("");
-    invalid.expectStdErrEqual("termole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H] [[-- | -e] PROGRAM [ARG ...]]\ntermole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] applet [--stderr] -- PROGRAM [ARG ...]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (Terminal only)    -e PROGRAM [ARG ...]\n");
+    invalid.expectStdErrEqual("termole [-c FILE] [--script FILE] [-o [SECTION.]KEY=VALUE]... [--working-directory DIR] [-W COLSxROWS | -w WIDTHxHEIGHT] [-m | -F] [-H | --pipe [--stderr]] [[-- | -e] PROGRAM [ARG ...]]\ntermole --check-config [OPTIONS...]\ntermole reload PID\n-c, --config FILE    -o, --override [SECTION.]KEY=VALUE    -C, --check-config\n-f, --font FONT    -t, --term TERM    -T, --title TITLE    -a, --app-id ID\n-H, --hold (without --pipe)    -e PROGRAM [ARG ...]\n");
     test_step.dependOn(&invalid.step);
 
     const replay = b.addExecutable(.{

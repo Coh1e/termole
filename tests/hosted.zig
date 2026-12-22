@@ -22,7 +22,7 @@ fn windows(pid: u32, count: usize) !c.HWND {
 
 fn start(io: std.Io, exe: []const u8, pid: []const u8, dir: []const u8, script: []const u8) !Child {
     return std.process.spawn(io, .{
-        .argv = &.{ exe, "--client", pid, "-D", dir, "applet", "--stderr", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script },
+        .argv = &.{ exe, "--client", pid, "-D", dir, "--pipe", "--stderr", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -151,9 +151,9 @@ fn checkScriptDirectory(io: std.Io, a: std.mem.Allocator, exe: []const u8, plugi
     const project = try std.fs.path.join(a, &.{ base, "project" });
     for ([_]bool{ false, true }) |hosted| {
         const args: []const []const u8 = if (hosted)
-            &.{ app, "--client", pid, "applet", "--", "cmd.exe", "/d", "/c", "exit 48" }
+            &.{ app, "--client", pid, "--pipe", "--", "cmd.exe", "/d", "/c", "exit 48" }
         else
-            &.{ app, "applet", "--", "cmd.exe", "/d", "/c", "exit 48" };
+            &.{ app, "--pipe", "--", "cmd.exe", "/d", "/c", "exit 48" };
         var plain = try std.process.spawn(io, .{ .cwd = .{ .path = project }, .argv = args, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
         defer plain.kill(io);
         try finish(@src().line, io, &plain, "", "", 48);
@@ -709,7 +709,7 @@ fn checkLaunchGeometry(io: std.Io, a: std.mem.Allocator, exe: []const u8, pid: [
     const Mode = enum { normal, maximized, fullscreen };
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(a);
-    for ([_]bool{ false, true }) |hosted| for ([_]bool{ false, true }) |applet| {
+    for ([_]bool{ false, true }) |hosted| for ([_]bool{ false, true }) |pipe| {
         for ([_]Mode{ .normal, .maximized, .fullscreen }) |mode| {
             argv.clearRetainingCapacity();
             try argv.append(a, exe);
@@ -721,7 +721,7 @@ fn checkLaunchGeometry(io: std.Io, a: std.mem.Allocator, exe: []const u8, pid: [
                 .maximized => try argv.appendSlice(a, &.{ "-w", "671x373", "-F", "--maximized" }),
                 .fullscreen => try argv.appendSlice(a, &.{ "--window-size-pixels=671x373", "-m", "--fullscreen" }),
             }
-            if (applet) try argv.append(a, "applet");
+            if (pipe) try argv.append(a, "--pipe");
             try argv.appendSlice(a, &.{ "--", "cmd.exe", "/d", "/q" });
             var child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
             defer child.kill(io);
@@ -748,7 +748,7 @@ fn checkLaunchGeometry(io: std.Io, a: std.mem.Allocator, exe: []const u8, pid: [
             var client: c.RECT = undefined;
             if (c.GetClientRect(hwnd, &client) == 0) return error.WindowGeometry;
             if (c.IsZoomed(hwnd) != 0 or client.right != width or client.bottom != height) {
-                std.debug.print("launch {s} hosted={} applet={} dpi={d} expected={d}x{d} client={d}x{d}\n", .{ @tagName(mode), hosted, applet, dpi, width, height, client.right, client.bottom });
+                std.debug.print("launch {s} hosted={} pipe={} dpi={d} expected={d}x{d} client={d}x{d}\n", .{ @tagName(mode), hosted, pipe, dpi, width, height, client.right, client.bottom });
                 return error.LaunchPixels;
             }
             if (mode == .normal) {
@@ -766,8 +766,8 @@ fn checkLaunchGeometry(io: std.Io, a: std.mem.Allocator, exe: []const u8, pid: [
 // truncate high bits or reinterpret STILL_ACTIVE after the process signals.
 fn checkExitCodes(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8) !void {
     for ([_]bool{ false, true }) |hosted| {
-        for ([_]bool{ false, true }) |applet| for ([_]bool{ false, true }) |custom| {
-            const status: u32 = if (applet) 0x81234567 else if (hosted) 259 else 0;
+        for ([_]bool{ false, true }) |pipe| for ([_]bool{ false, true }) |custom| {
+            const status: u32 = if (pipe) 0x81234567 else if (hosted) 259 else 0;
             var buf: [16]u8 = undefined;
             const value = try std.fmt.bufPrint(&buf, "{d}", .{status});
             var argv: [15][]const u8 = undefined;
@@ -781,11 +781,11 @@ fn checkExitCodes(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8
                 argv[count..][0..4].* = .{ "-D", "tests", "-W", "55x12" };
                 count += 4;
             }
-            if (applet) {
-                argv[count..][0..2].* = .{ "applet", "--stderr" };
+            if (pipe) {
+                argv[count..][0..2].* = .{ "--pipe", "--stderr" };
                 count += 2;
             }
-            argv[count..][0..5].* = .{ "--", self, "--exit-probe", value, if (applet) "pipes" else "console" };
+            argv[count..][0..5].* = .{ "--", self, "--exit-probe", value, if (pipe) "pipes" else "console" };
             count += 5;
             if (custom) {
                 argv[count] = "custom";
@@ -796,7 +796,7 @@ fn checkExitCodes(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8
             if (c.WaitForSingleObject(child.id.?, 10000) != c.WAIT_OBJECT_0) return error.ExitProbeTimeout;
             var actual: u32 = 0;
             if (c.GetExitCodeProcess(child.id.?, &actual) == 0 or actual != status) return error.ExitProbeStatus;
-            if (applet) {
+            if (pipe) {
                 try expectStream(@src().line, io, child.stdout.?, "\xff\x00\x80");
                 try expectStream(@src().line, io, child.stderr.?, "diagnostic");
             }
@@ -850,7 +850,7 @@ fn eofProbe(io: std.Io, redirect: bool) !void {
     if (c.FlushConsoleInputBuffer(keyboard) == 0) return error.FlushKeyboard;
     // A console flush cannot drain WM_CHAR messages or writes in transit.
     // Fence the same HWND -> ConPTY path before checking any protocol bytes.
-    const gate = "\x1b]2;applet-input-gate\x07";
+    const gate = "\x1b]2;pipe-input-gate\x07";
     var size: u32 = 0;
     if (c.WriteFile(display, gate, gate.len, &size, null) == 0 or size != gate.len) return error.PromptFailed;
     var matched: usize = 0;
@@ -863,14 +863,14 @@ fn eofProbe(io: std.Io, redirect: bool) !void {
     if (c.WriteFile(display, prompt, prompt.len, &size, null) == 0 or size != prompt.len) return error.PromptFailed;
     // ConPTY may forward titles ahead of the preceding Sixel and text.
     expectModeReply(keyboard, "\x1bP1+r5846\x1b\\", null, 0, 96);
-    const ready = "\x1b]2;applet-after-eof\x07";
+    const ready = "\x1b]2;pipe-after-eof\x07";
     if (c.WriteFile(display, ready, ready.len, &size, null) == 0 or size != ready.len) c.ExitProcess(97);
     // In terminal mode stderr goes to the window, so expose the failure
     // stage through the process status as well.
     if (c.ReadFile(keyboard, &buf, 1, &size, null) == 0 or size != 1) c.ExitProcess(91);
     if (buf[0] != 'k') c.ExitProcess(0x5c00 | @as(u32, buf[0]));
     const cols: i16 = if (redirect) 64 else 80;
-    const rows: i16 = if (redirect) 14 else 16;
+    const rows: i16 = if (redirect) 14 else 24;
     var current: c.CONSOLE_SCREEN_BUFFER_INFO = undefined;
     if (c.GetConsoleScreenBufferInfo(display, &current) == 0) c.ExitProcess(93);
     if (initial.dwSize.X != cols or initial.dwSize.Y != rows) c.ExitProcess(94);
@@ -914,14 +914,14 @@ fn reloadKey(hwnd: c.HWND, key: u32) !void {
     if (c.PostMessageW(hwnd, c.WM_KEYDOWN, key, bits) == 0 or c.PostMessageW(hwnd, c.WM_KEYUP, key, bits | 0xc0000000) == 0) return error.ReloadKey;
 }
 
-fn waitAppletTitle(hwnd: c.HWND, process: c.HANDLE, hosted: bool, redirect: bool, comptime title: []const u8) !void {
+fn waitPipeTitle(hwnd: c.HWND, process: c.HANDLE, hosted: bool, redirect: bool, comptime title: []const u8) !void {
     const expected = std.unicode.utf8ToUtf16LeStringLiteral(title);
     var text: [128]u16 = undefined;
     var stage: []const u16 = &.{};
     errdefer {
         var code: u32 = 0;
         _ = c.GetExitCodeProcess(process, &code);
-        std.debug.print("Applet hosted={} redirect={} expected={s} last={f} exit=0x{x} window={}\n", .{
+        std.debug.print("Pipe hosted={} redirect={} expected={s} last={f} exit=0x{x} window={}\n", .{
             hosted, redirect, title, std.unicode.fmtUtf16Le(stage), code, c.IsWindow(hwnd) != 0,
         });
     }
@@ -932,18 +932,18 @@ fn waitAppletTitle(hwnd: c.HWND, process: c.HANDLE, hosted: bool, redirect: bool
         stage = text[0..len];
         if (std.mem.eql(u16, stage, expected)) return;
         switch (c.WaitForSingleObject(process, 20)) {
-            0 => return error.AppletExitedBeforeTitle,
+            0 => return error.PipeExitedBeforeTitle,
             c.WAIT_TIMEOUT => {},
-            else => return error.AppletWaitFailed,
+            else => return error.PipeWaitFailed,
         }
-        if (c.IsWindow(hwnd) == 0) return error.AppletWindowClosed;
+        if (c.IsWindow(hwnd) == 0) return error.PipeWindowClosed;
     }
     return error.SharedTitleTimeout;
 }
 
-fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []const u8, pid: []const u8, server_id: u32, captures: *Captures) !void {
+fn checkPipeEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []const u8, pid: []const u8, server_id: u32, captures: *Captures) !void {
     const dir = std.Io.Dir.cwd();
-    const script = try std.fmt.allocPrint(a, ".zig-cache/applet-reload-{s}.js", .{pid});
+    const script = try std.fmt.allocPrint(a, ".zig-cache/pipe-reload-{s}.js", .{pid});
     const fixture = try dir.createFile(io, script, .{ .exclusive = true });
     fixture.close(io);
     defer dir.deleteFile(io, script) catch {};
@@ -960,7 +960,7 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
                 try dir.writeFile(io, .{ .sub_path = script, .data =
                     \\termole.set("main.initial-window-size-chars", "72x18");
                     \\setInterval(() => {
-                    \\  if (termole.sharedGet("test/applet-replaced")) termole.send("x");
+                    \\  if (termole.sharedGet("test/pipe-replaced")) termole.send("x");
                     \\}, 10);
                     \\termole.on("reload", () => termole.send("x"));
                     \\termole.bind("F8", () => {
@@ -972,7 +972,7 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
                 argv[n..][0..6].* = .{ "--script", script, "-o", "key-bindings.reload-config=F6", "-W", "64x14" };
                 n += 6;
             }
-            argv[n] = "applet";
+            argv[n] = "--pipe";
             n += 1;
             if (redirect) {
                 argv[n] = "--stderr";
@@ -985,7 +985,7 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
             errdefer if (child.id) |process| {
                 var code: u32 = 0;
                 if (c.GetExitCodeProcess(process, &code) != 0)
-                    std.debug.print("Applet probe hosted={} redirect={} exit=0x{x}\n", .{ hosted, redirect, code });
+                    std.debug.print("Pipe probe hosted={} redirect={} exit=0x{x}\n", .{ hosted, redirect, code });
             };
             // Keep the child blocked on its very first read until input is
             // isolated, including during the binary round trip before EOF.
@@ -997,21 +997,21 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
             if (c.IsWindowEnabled(hwnd) != 0) return error.ProbeInputIsolation;
             child.stdin.?.close(io);
             child.stdin = null;
-            try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "applet-input-gate");
+            try waitPipeTitle(hwnd, child.id.?, hosted, redirect, "pipe-input-gate");
             try postEofMarker(hwnd);
-            try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "applet-after-eof");
+            try waitPipeTitle(hwnd, child.id.?, hosted, redirect, "pipe-after-eof");
             captures.check(hwnd, if (hosted) "hosted EOF" else "standalone EOF", null);
             if (redirect) {
-                try dir.writeFile(io, .{ .sub_path = script, .data = "throw Error('rejected applet');" });
+                try dir.writeFile(io, .{ .sub_path = script, .data = "throw Error('rejected pipe');" });
                 try expectRejectedReload(io, exe, try std.fmt.allocPrint(a, "{d}", .{owner}));
-                try expectLivePrefix(@src().line, io, child.stderr.?, "termole: reload failed (ScriptEvaluation: rejected applet)\n");
+                try expectLivePrefix(@src().line, io, child.stderr.?, "termole: reload failed (ScriptEvaluation: rejected pipe)\n");
                 try reloadKey(hwnd, c.VK_F8);
-                try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "old-realm-live");
+                try waitPipeTitle(hwnd, child.id.?, hosted, redirect, "old-realm-live");
                 try dir.writeFile(io, .{ .sub_path = script, .data =
                     \\termole.set("main.locked-title", true);
                     \\let reloads = 0;
                     \\setInterval(() => {
-                    \\  if (termole.sharedGet("test/applet-replaced")) termole.send("x");
+                    \\  if (termole.sharedGet("test/pipe-replaced")) termole.send("x");
                     \\}, 10);
                     \\termole.on("reload", () => {
                     \\  if (++reloads > 1) termole.send("x");
@@ -1020,20 +1020,20 @@ fn checkAppletEof(io: std.Io, a: std.mem.Allocator, exe: []const u8, self: []con
                     \\termole.bind("F7", () => termole.reload());
                 });
                 try reloadKey(hwnd, c.VK_F6);
-                try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "shortcut-reloaded");
+                try waitPipeTitle(hwnd, child.id.?, hosted, redirect, "shortcut-reloaded");
                 try dir.writeFile(io, .{ .sub_path = script, .data =
                     \\termole.set("main.locked-title", true);
                     \\termole.on("reload", () => {
                     \\  if (termole.text("visible").includes("RELOAD-MARK")) termole.set("main.title", "script-reloaded");
                     \\});
                     \\termole.bind("F8", () => {
-                    \\  termole.sharedSet("test/applet-replaced", true);
+                    \\  termole.sharedSet("test/pipe-replaced", true);
                     \\  setTimeout(() => termole.send("k"), 150);
                     \\});
                 });
                 try reloadKey(hwnd, c.VK_F7);
-                try waitAppletTitle(hwnd, child.id.?, hosted, redirect, "script-reloaded");
-                if (try windows(owner, 1) != hwnd) return error.AppletWindowReplaced;
+                try waitPipeTitle(hwnd, child.id.?, hosted, redirect, "script-reloaded");
+                if (try windows(owner, 1) != hwnd) return error.PipeWindowReplaced;
                 captures.check(hwnd, if (hosted) "hosted reload" else "standalone reload", null);
                 try reloadKey(hwnd, c.VK_F8);
             } else {
@@ -1088,9 +1088,9 @@ fn awaitGate(expected: u32) !void {
 fn blockedCaller(io: std.Io, exe: []const u8, self: []const u8, target: []const u8, mode: []const u8) !void {
     const hosted = !std.mem.eql(u8, target, "standalone");
     const args: []const []const u8 = if (hosted)
-        &.{ exe, "--client", target, "-o", "key-bindings.search-start=F5", "-o", "key-bindings.show-urls-launch=F6", "-o", "url.label-letters=12", "applet", "--", self, "--blocked-output", mode }
+        &.{ exe, "--client", target, "-o", "key-bindings.search-start=F5", "-o", "key-bindings.show-urls-launch=F6", "-o", "url.label-letters=12", "--pipe", "--", self, "--blocked-output", mode }
     else
-        &.{ exe, "-o", "key-bindings.search-start=F5", "-o", "key-bindings.show-urls-launch=F6", "-o", "url.label-letters=12", "applet", "--", self, "--blocked-output", mode };
+        &.{ exe, "-o", "key-bindings.search-start=F5", "-o", "key-bindings.show-urls-launch=F6", "-o", "url.label-letters=12", "--pipe", "--", self, "--blocked-output", mode };
     var client = try std.process.spawn(io, .{ .argv = args, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
     defer client.kill(io);
     const task = try readPid(client.stdout.?);
@@ -1119,9 +1119,9 @@ fn blockedCaller(io: std.Io, exe: []const u8, self: []const u8, target: []const 
 fn checkBlockedDiagnostics(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, server_id: u32, failure: []const u8) !void {
     for ([_]bool{ false, true }) |hosted| {
         const argv: []const []const u8 = if (hosted)
-            &.{ exe, "--client", pid, "--script", failure, "applet", "--stderr", "--", self, "--blocked-output", "stderr" }
+            &.{ exe, "--client", pid, "--script", failure, "--pipe", "--stderr", "--", self, "--blocked-output", "stderr" }
         else
-            &.{ exe, "--script", failure, "applet", "--stderr", "--", self, "--blocked-output", "stderr" };
+            &.{ exe, "--script", failure, "--pipe", "--stderr", "--", self, "--blocked-output", "stderr" };
         var client = try std.process.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
         defer client.kill(io);
         const task_id = try readPid(client.stdout.?);
@@ -1157,12 +1157,12 @@ fn enterSystemLoop(hwnd: c.HWND, menu: bool) !void {
     return if (menu) error.MenuNotEntered else error.MoveNotEntered;
 }
 
-// Start a second Applet while the first has a full stdout pipe and an open
+// Start a second Pipe while the first has a full stdout pipe and an open
 // confirmation dialog. Its own client must stay usable across peer teardown.
 fn checkSibling(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, server_id: u32, blocked: c.HWND, caller: *Child, client: c.HANDLE, task: c.HANDLE) !void {
     const prompt = try waitLinkPrompt(blocked);
     var sibling = try std.process.spawn(io, .{
-        .argv = &.{ exe, "--client", pid, "-W", "64x14", "applet", "--stderr", "--", self, "--eof-probe", "redirect" },
+        .argv = &.{ exe, "--client", pid, "-W", "64x14", "--pipe", "--stderr", "--", self, "--eof-probe", "redirect" },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -1173,8 +1173,8 @@ fn checkSibling(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, 
     try expectLivePrefix(@src().line, io, sibling.stderr.?, "\x00diag\xff");
     sibling.stdin.?.close(io);
     sibling.stdin = null;
-    try postEofMarker(try windowByTitle(server_id, "applet-input-gate"));
-    const hwnd = try windowByTitle(server_id, "applet-after-eof");
+    try postEofMarker(try windowByTitle(server_id, "pipe-input-gate"));
+    const hwnd = try windowByTitle(server_id, "pipe-after-eof");
     _ = try windows(server_id, 2);
     if (hwnd == blocked or c.IsWindowEnabled(hwnd) == 0 or c.IsWindowEnabled(blocked) != 0 or
         try waitLinkPrompt(blocked) != prompt or
@@ -1186,11 +1186,11 @@ fn checkSibling(io: std.Io, exe: []const u8, self: []const u8, pid: []const u8, 
     // windows() counts visible windows. Destruction on the Server's UI
     // thread can still be in progress after the client and task exit.
     for (0..500) |_| {
-        if (c.IsWindowVisible(hwnd) == 0 or c.IsWindowEnabled(hwnd) == 0) return error.WrongAppletClosed;
+        if (c.IsWindowVisible(hwnd) == 0 or c.IsWindowEnabled(hwnd) == 0) return error.WrongPipeClosed;
         if (c.IsWindow(blocked) == 0 and c.IsWindow(prompt) == 0) break;
         c.Sleep(10);
-    } else return error.AppletWindowCleanupTimeout;
-    if (try windows(server_id, 1) != hwnd) return error.WrongAppletClosed;
+    } else return error.PipeWindowCleanupTimeout;
+    if (try windows(server_id, 1) != hwnd) return error.WrongPipeClosed;
     if (c.WaitForSingleObject(caller.id.?, 0) != c.WAIT_TIMEOUT) return error.PrematureCallerExit;
     const done: u32 = 2;
     try caller.stdin.?.writeStreamingAll(io, std.mem.asBytes(&done));
@@ -1323,7 +1323,7 @@ fn checkClientOptions(io: std.Io, a: std.mem.Allocator, exe: []const u8, probe: 
     try vars.put("TERMOLE_EMPTY", "nonempty");
     for ([_]bool{ true, false }) |forward| {
         const prefix = [_][]const u8{ exe, "--client", pid };
-        const rest = [_][]const u8{ "-c", config, "--script", script, "applet", "--stderr", "--", probe, "--env-stream" };
+        const rest = [_][]const u8{ "-c", config, "--script", script, "--pipe", "--stderr", "--", probe, "--env-stream" };
         const normal = prefix ++ rest;
         const custom = prefix ++ [_][]const u8{"--client-environment"} ++ rest;
         var child = try std.process.spawn(io, .{ .argv = if (forward) &custom else &normal, .environ_map = &vars, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
@@ -1332,14 +1332,14 @@ fn checkClientOptions(io: std.Io, a: std.mem.Allocator, exe: []const u8, probe: 
         try expectStream(@src().line, io, child.stdout.?, if (forward) "second|config|absent|script||中文=a=b" else "server|config|server-only|script||中文=a=b");
         try expectStream(@src().line, io, child.stderr.?, "");
         const result = try child.wait(io);
-        if (result != .exited or result.exited != 37) return error.AppletStatus;
+        if (result != .exited or result.exited != 37) return error.PipeStatus;
         if (try windows(id, 1) != hwnd) return error.ClientIsolation;
     }
     if (c.PostMessageW(hwnd, c.WM_CLOSE, 0, 0) == 0) return error.CloseTimeout;
     _ = try windows(id, 0);
     for ([_][]const []const u8{
         &.{ exe, "--client", pid, "--no-wait", "--", "termole-missing-program-18b77.exe" },
-        &.{ exe, "--client", pid, "-N", "applet", "--", probe },
+        &.{ exe, "--client", pid, "-N", "--pipe", "--", probe },
         &.{ exe, "-N", "--", probe },
         &.{ exe, "-E", "--", probe },
     }, [_]u8{ 1, 2, 2, 2 }) |argv, expected| {
@@ -1460,7 +1460,7 @@ fn reloadDuringPrompt(io: std.Io, exe: []const u8, owner: u32, hwnd: c.HWND, pop
         if (c.IsWindow(popup) == 0 and c.IsWindowEnabled(hwnd) != 0) break;
         c.Sleep(10);
     } else return error.StaleConfirmation;
-    if (try windows(owner, 1) != hwnd or c.WaitForSingleObject(task, 0) != c.WAIT_TIMEOUT) return error.AppletWindowReplaced;
+    if (try windows(owner, 1) != hwnd or c.WaitForSingleObject(task, 0) != c.WAIT_TIMEOUT) return error.PipeWindowReplaced;
     _ = try blockedLinkPrompt(owner, hwnd);
 }
 
@@ -1563,12 +1563,12 @@ pub fn main(init: std.process.Init) !void {
             var child = try std.process.spawn(io, .{ .argv = argv });
             defer child.kill(io);
             if (c.WaitForSingleObject(child.id.?, 60000) != c.WAIT_OBJECT_0) {
-                std.debug.print("Applet reload timed out (shell={})\n", .{shell});
+                std.debug.print("Pipe reload timed out (shell={})\n", .{shell});
                 return error.StreamTimeout;
             }
             const status = try child.wait(io);
             if (status != .exited or status.exited != 43) {
-                std.debug.print("Applet reload failed (shell={}): {any}\n", .{ shell, status });
+                std.debug.print("Pipe reload failed (shell={}): {any}\n", .{ shell, status });
                 return error.StreamExit;
             }
         }
@@ -1645,7 +1645,7 @@ pub fn main(init: std.process.Init) !void {
         c.ExitProcess(23);
     }
     if (std.mem.eql(u8, first_arg, "--argv-probe")) {
-        for ([_][]const u8{ "", "中文 路径\\", "a\"b", "--client", "-C", "applet", "--" }) |expected| {
+        for ([_][]const u8{ "", "中文 路径\\", "a\"b", "--client", "-C", "--pipe", "--" }) |expected| {
             if (!std.mem.eql(u8, args.next() orelse return error.ShortCommand, expected)) return error.CommandChanged;
         }
         if (args.next() != null) return error.LongCommand;
@@ -1719,21 +1719,21 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, exe, "--eof-probe")) return eofProbe(io, std.mem.eql(u8, args.next() orelse return error.MissingMode, "redirect"));
     if (std.mem.eql(u8, exe, "--exit-probe")) {
         const status = try std.fmt.parseInt(u32, args.next() orelse return error.MissingStatus, 10);
-        const applet = std.mem.eql(u8, args.next() orelse return error.MissingMode, "pipes");
+        const pipe = std.mem.eql(u8, args.next() orelse return error.MissingMode, "pipes");
         const screen = c.CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("CONOUT$"), c.GENERIC_READ, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, null, c.OPEN_EXISTING, 0, null);
         if (screen == c.INVALID_HANDLE_VALUE) return error.NoDisplay;
         var info: c.CONSOLE_SCREEN_BUFFER_INFO = undefined;
         const queried = c.GetConsoleScreenBufferInfo(screen, &info);
         _ = c.CloseHandle(screen);
         const custom = args.next() != null;
-        const rows: i16 = if (custom) 12 else if (applet) 16 else 24;
+        const rows: i16 = if (custom) 12 else 24;
         const cols: i16 = if (custom) 55 else 80;
         if (queried == 0 or info.dwSize.X != cols or info.dwSize.Y != rows) return error.GridMismatch;
         if (custom) {
             const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", a);
             if (!std.mem.eql(u8, std.fs.path.basename(cwd), "tests")) return error.WorkingDirectoryMismatch;
         }
-        if (applet) {
+        if (pipe) {
             try std.Io.File.stdout().writeStreamingAll(io, "\xff\x00\x80");
             try std.Io.File.stderr().writeStreamingAll(io, "diagnostic");
         }
@@ -1822,6 +1822,13 @@ pub fn main(init: std.process.Init) !void {
             const status = try child.wait(io);
             if (status != .exited or status.exited != 0) return error.LogProbe;
         }
+        // Interactive PowerShell can print its prompt before a GUI child fails.
+        std.debug.print("PS> ", .{});
+        var failed = try std.process.spawn(io, .{ .argv = &.{ ".\\termole.exe", "-c", "log-probe.toml", "-lnever", "--", "termole-missing-log-probe.exe" } });
+        defer failed.kill(io);
+        const result = try failed.wait(io);
+        if (result != .exited or result.exited == 0) return error.ExpectedSpawnFailure;
+        std.debug.print("next", .{});
         return;
     }
     if (std.mem.eql(u8, exe, "--hint-paste-probe")) {
@@ -2026,7 +2033,7 @@ pub fn main(init: std.process.Init) !void {
     if (pixels_only) {
         // PrintWindow returns white for DXGI surfaces on inactive desktops.
         // Repeat the six EOF/reload captures and the held DEC 5 frame here.
-        try checkAppletEof(io, a, exe, self, pid, id, &captures);
+        try checkPipeEof(io, a, exe, self, pid, id, &captures);
         const sink = try std.Io.Dir.cwd().realPathFileAlloc(io, self, a);
         const reported = try std.Io.Dir.cwd().realPathFileAlloc(io, "tests", a);
         std.mem.replaceScalar(u8, reported, '\\', '/');
@@ -2050,7 +2057,7 @@ pub fn main(init: std.process.Init) !void {
     const probe_dir = std.Io.Dir.cwd();
     try probe_dir.copyFile(self, probe_dir, probe_path, io, .{ .replace = false });
     defer probe_dir.deleteFile(io, probe_path) catch {};
-    const probe = [_][]const u8{ try probe_dir.realPathFileAlloc(io, probe_path, a), "--argv-probe", "", "中文 路径\\", "a\"b", "--client", "-C", "applet", "--" };
+    const probe = [_][]const u8{ try probe_dir.realPathFileAlloc(io, probe_path, a), "--argv-probe", "", "中文 路径\\", "a\"b", "--client", "-C", "--pipe", "--" };
     try checkUrlLaunch(io, a, exe, probe[0], pid);
     try checkClientOptions(io, a, exe, probe[0], id, pid);
     // Run the same argument boundaries through both launch paths.
@@ -2061,8 +2068,11 @@ pub fn main(init: std.process.Init) !void {
             &.{ "-d", "error", "-W", "55x12" },
             &.{"-e"},
             &.{"--"},
+            &.{"--pipe"},
+            &.{ "--pipe", "-e" },
+            &.{ "--pipe", "--stderr", "-e" },
             &.{ "--working-directory", "tests", "--window-size-pixels=640x360", "--title", "中文 标题", "--" },
-            &.{ "--window-size-chars=55x12", "--override", "locked-title=true", "applet", "--" },
+            &.{ "--window-size-chars=55x12", "--override", "locked-title=true", "--pipe", "--" },
         }) |options| {
             var argv: [3 + 6 + probe.len][]const u8 = undefined;
             @memcpy(argv[0..prefix.len], prefix);
@@ -2077,7 +2087,13 @@ pub fn main(init: std.process.Init) !void {
     for ([_][]const []const u8{
         &.{ exe, "--unknown-option" },
         &.{ exe, "--client", pid, "-e" },
-        &.{ exe, "applet", self, "--argv-probe" },
+        &.{ exe, "--pipe" },
+        &.{ exe, "--pipe", "-e" },
+        &.{ exe, "--pipe", "--stderr", "--stderr", self },
+        &.{ exe, "--stderr", "--", self },
+        &.{ exe, "--pipe", "-H", self },
+        &.{ exe, "--client", pid, "--pipe", "-N", self },
+        &.{ exe, "--pipe", "--pipe", self },
         &.{ exe, "-C", self },
         &.{ exe, "", "arg" },
     }) |argv| {
@@ -2110,7 +2126,7 @@ pub fn main(init: std.process.Init) !void {
     if (notice_status != .exited or notice_status.exited != 46) return error.NotificationFailed;
     const script = "[Console]::Error.Write((Get-Location).Path.Split('\\')[-1]);[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());exit ";
     var left = try std.process.spawn(io, .{
-        .argv = &.{ exe, "--client", pid, "-dnone", "-lalways", "--config", config, "-o", "environment.TERMOLE_HOSTED_64C87B=cli value", "-D", "src", "applet", "--stderr", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::Error.Write($env:TERMOLE_HOSTED_64C87B + '/' + $env:TERM + '/' + $env:COLORTERM + '/' + ($env:PWD -eq (Get-Location).Path) + '/');" ++ script ++ "31" },
+        .argv = &.{ exe, "--client", pid, "-dnone", "-lalways", "--config", config, "-o", "environment.TERMOLE_HOSTED_64C87B=cli value", "-D", "src", "--pipe", "--stderr", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::Error.Write($env:TERMOLE_HOSTED_64C87B + '/' + $env:TERM + '/' + $env:COLORTERM + '/' + ($env:PWD -eq (Get-Location).Path) + '/');" ++ script ++ "31" },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -2139,7 +2155,7 @@ pub fn main(init: std.process.Init) !void {
     abandoned.kill(io);
     _ = try windows(id, 1);
     var failing = try std.process.spawn(io, .{
-        .argv = &.{ exe, "--client", pid, "--script", failure, "applet", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());exit 41" },
+        .argv = &.{ exe, "--client", pid, "--script", failure, "--pipe", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());exit 41" },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -2150,7 +2166,7 @@ pub fn main(init: std.process.Init) !void {
     // A second caller receives its own live diagnostics before stdin EOF.
     // The first caller's stderr must still contain only its child output.
     var timed = try std.process.spawn(io, .{
-        .argv = &.{ exe, "--client", pid, "-o", "tweak.render-timer=both", "applet", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());exit 39" },
+        .argv = &.{ exe, "--client", pid, "-o", "tweak.render-timer=both", "--pipe", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput());exit 39" },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -2399,7 +2415,7 @@ pub fn main(init: std.process.Init) !void {
     third.kill(io);
     _ = try windows(id, 0);
 
-    try checkAppletEof(io, a, exe, self, pid, id, &captures);
+    try checkPipeEof(io, a, exe, self, pid, id, &captures);
     const marker = try std.fmt.allocPrint(a, ".zig-cache/pipe-{s}.txt", .{pid});
     const file = try cwd.createFile(io, marker, .{ .exclusive = true });
     file.close(io);
@@ -2615,16 +2631,16 @@ pub fn main(init: std.process.Init) !void {
     // A single scripted window manages two peers that never loaded scripts.
     var shell = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "-D", "src", "-o", "environment.TERMOLE_CHILD_MARK=from peer", "--", "cmd.exe", "/d", "/q" } });
     defer shell.kill(io);
-    var applet = try start(io, exe, pid, "src", "Start-Sleep -Seconds 60");
-    defer applet.kill(io);
+    var pipe = try start(io, exe, pid, "src", "Start-Sleep -Seconds 60");
+    defer pipe.kill(io);
     _ = try windows(id, 2);
     var controller = try std.process.spawn(io, .{ .argv = &.{ exe, "--client", pid, "--script", control, "--", "cmd.exe", "/d", "/q" } });
     defer controller.kill(io);
     try waitTitle(id, "controller-ok");
-    if (c.WaitForSingleObject(shell.id.?, 10000) != 0 or c.WaitForSingleObject(applet.id.?, 10000) != 0) return error.ControlTimeout;
+    if (c.WaitForSingleObject(shell.id.?, 10000) != 0 or c.WaitForSingleObject(pipe.id.?, 10000) != 0) return error.ControlTimeout;
     const shell_status = try shell.wait(io);
-    const applet_status = try applet.wait(io);
-    if (shell_status != .exited or shell_status.exited != 43 or applet_status != .exited or applet_status.exited != 1)
+    const pipe_status = try pipe.wait(io);
+    if (shell_status != .exited or shell_status.exited != 43 or pipe_status != .exited or pipe_status.exited != 1)
         return error.ControlStatus;
     _ = try windows(id, 1);
     if (captures.failures != 0) return error.DesktopCaptureFailures;

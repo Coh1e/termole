@@ -14,7 +14,7 @@
 | 297 `pad` | 内边距 | config:308,1160 / window:331 | 有，检查非对称边距 |
 | 334 `resize-delay-ms`、357 `resize-by-cells`、372 `resize-keep-grid` | 调整延迟、按格吸附、保持网格 | window.zig exerciseFloatingResize / tests/desktop.zig | 默认 100ms、开启吸附、保持网格。窗口消息覆盖延迟、零延迟与两种网格策略。系统鼠标拖动确认按格吸附和 ConPTY 尺寸，跨屏待验 |
 | 384 `initial-color-theme` | 初始主题 | src/window.zig exerciseThemeColors | WARP 读回默认深色、显式浅色和切回深色后的已有单元格，索引色跟随主题，未提亮的真彩色保持原值 |
-| 397 `initial-window-size-pixels`、410 `initial-window-size-chars`、426 `initial-window-mode` | 初始像素、行列与窗口状态 | config:1126–1130 / main:134–145 | 独立与托管子进程读回 Terminal 80×24、Applet 80×16，指定 `-W 55x12` 后四种组合均为 55×12。`checkLaunchGeometry` 验证 TOML 像素尺寸、CLI 覆盖、最大化与全屏末项优先及恢复后的客户区尺寸，见[验证记录](../../foot-evidence.md) |
+| 397 `initial-window-size-pixels`、410 `initial-window-size-chars`、426 `initial-window-mode` | 初始像素、行列与窗口状态 | config:1126–1130 / main:134–145 | 独立与托管子进程读回 普通及管道会话默认 80×24，指定 `-W 55x12` 后四种组合均为 55×12。`checkLaunchGeometry` 验证 TOML 像素尺寸、CLI 覆盖、最大化与全屏末项优先及恢复后的客户区尺寸，见[验证记录](../../foot-evidence.md) |
 | 430 `title`、433 `locked-title` | 标题与锁定 | config:1140,1152 / vt:6962 | 有，应用改标题时检查锁定 |
 | 437 `app-id` | 应用标识 | config:1137 / window:56 | 适配，Windows 任务栏标识 |
 | 443 `toplevel-tag` | 合成器顶层标签 | main:93–169 | 平台项，Wayland 窗口分类标签无直接映射 |

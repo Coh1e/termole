@@ -2,7 +2,7 @@ const std = @import("std");
 const log = @import("log.zig");
 const c = @import("sdk");
 const H = std.os.windows.HANDLE;
-const Streams = @import("session").AppletStreams;
+const PipeConnection = @import("session").PipeConnection;
 // Interim diagnostic records precede the final exit status. The high bit
 // belongs to the length so every 32-bit child exit code remains available.
 const diagnostic_flag: u32 = 1 << 31;
@@ -36,14 +36,14 @@ fn transfer(pipe: H, comptime writing: bool, bytes: if (writing) []const u8 else
     }
 }
 
-pub fn request(io: std.Io, pid: u32, line: []const u16, caller: ?H, streams: ?Streams, send_environment: bool) !u32 {
+pub fn request(io: std.Io, pid: u32, line: []const u16, connection: ?PipeConnection, send_environment: bool) !u32 {
     var buf: [64]u16 = undefined;
     const path = try name(pid, &buf);
     var cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const cwd = cwd_buf[0..try std.Io.Dir.cwd().realPath(io, &cwd_buf)];
     var header = Header{ .units = @intCast(line.len), .cwd_len = @intCast(cwd.len) };
     if (send_environment) header.magic = environment_magic;
-    if (streams) |s| header.handles = .{ @intFromPtr(caller), @intFromPtr(s.stdin), @intFromPtr(s.stdout), @intFromPtr(s.stderr) };
+    if (connection) |p| header.handles = .{ @intFromPtr(p.caller), @intFromPtr(p.streams.stdin), @intFromPtr(p.streams.stdout), @intFromPtr(p.streams.stderr) };
     var attempts: usize = 0;
     const pipe = while (attempts < 100) : (attempts += 1) {
         const h = c.CreateFileW(path.ptr, 0xc0000000, 0, null, c.OPEN_EXISTING, c.SECURITY_SQOS_PRESENT | c.SECURITY_IDENTIFICATION, null);

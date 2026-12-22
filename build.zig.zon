@@ -1,7 +1,7 @@
 .{
     .name = .termole,
     .fingerprint = 0x203714bf0ae2661b,
-    .version = "0.2.2",
+    .version = "0.2.3",
     .dependencies = .{
         .ghostty = .{
             .url = "https://release.files.ghostty.org/libghostty-vt/1.0.1/ghostty-vt-1.0.1-x86_64-windows-gnu.zip",

@@ -4332,7 +4332,7 @@ test "offscreen Direct2D reload changes surface precision without replacing font
     try exerciseRendererReload(.surface);
 }
 
-test "offscreen Direct2D failed Applet transfer keeps Sixel and old callbacks" {
+test "offscreen Direct2D failed Pipe transfer keeps Sixel and old callbacks" {
     try exerciseRendererReload(.failed_transfer);
 }
 
@@ -4646,8 +4646,8 @@ fn exerciseRendererReload(which: enum { surface, failed_transfer, alerts, resize
             \\termole.on("bell", () => termole.set("scrollback.multiplier", 17));
         , "old.js");
         defer state.settings.context.deinit();
-        // Transfer preflight only needs the Applet marker, not a child process.
-        state.settings.context.callbacks.?.list.items[0].applet = true;
+        // Transfer preflight only needs the Pipe marker, not a child process.
+        state.settings.context.callbacks.?.list.items[0].pipe = true;
         state.terminal.write("\x1bP7q#2!6~\x1b\\\x1bP7q#2!6");
         const storage = std.heap.ArenaAllocator.init(std.testing.allocator);
         try std.testing.expectError(error.NoScriptContext, state.replaceSettings(.{ .sixel = false }, storage));
@@ -4805,6 +4805,9 @@ test "automatic log color follows the child's real ConPTY stderr mode" {
     defer std.testing.allocator.free(text);
     var lines = std.mem.splitScalar(u8, std.mem.trim(u8, text, "\n"), '\n');
     for (0..6) |_| try std.testing.expectEqualStrings("termole: configuration valid", lines.next() orelse return error.MissingLog);
+    try std.testing.expectEqualStrings("PS>", std.mem.trimEnd(u8, lines.next() orelse return error.MissingPrompt, " "));
+    try std.testing.expectEqualStrings("termole: SpawnFailed", lines.next() orelse return error.MissingLog);
+    try std.testing.expectEqualStrings("next", lines.next() orelse return error.MissingInput);
     try std.testing.expect(lines.next() == null);
     var frame = try grid.Grid.init();
     defer frame.deinit();
@@ -6960,7 +6963,7 @@ const Window = struct {
                 r.deinit();
                 allocator.destroy(r);
             };
-            try self.settings.context.prepareAppletTransfer(cfg.context);
+            try self.settings.context.preparePipeTransfer(cfg.context);
             // A sent message can run inside MsgWait. Wake it to watch the owner.
             if (c.WaitForSingleObject(process, 0) != c.WAIT_TIMEOUT or c.PostMessageW(self.hwnd, c.WM_NULL, 0, 0) == 0) return error.ReloadUnavailable;
             self.staged = .{ .owner = owner, .process = process, .storage = storage, .cfg = cfg, .renderer = renderer };
@@ -7009,7 +7012,7 @@ const Window = struct {
         const replacing_script = self.settings.context.ptr != cfg.context.ptr;
         // Reserve before resizing or disabling Sixel: neither lost scrollback
         // nor released images can be recovered by restoring the old settings.
-        if (replacing_script) self.settings.context.prepareAppletTransfer(cfg.context) catch |err| {
+        if (replacing_script) self.settings.context.preparePipeTransfer(cfg.context) catch |err| {
             if (prepared) |r| r.deinit();
             return err;
         };
@@ -7047,7 +7050,7 @@ const Window = struct {
             try self.applyColors(&self.settings);
             return err;
         };
-        if (replacing_script) self.settings.context.transferPreparedApplets(cfg.context);
+        if (replacing_script) self.settings.context.transferPreparedPipes(cfg.context);
         if (previous) |*renderer| {
             renderer.deinit();
         } else if (Renderer.requestedFormat(&self.settings) != Renderer.requestedFormat(&cfg)) {
@@ -11180,7 +11183,9 @@ pub fn register() !void {
     if (c.RegisterClassW(&class) == 0) return error.RegisterClass;
 }
 
-pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.HANDLE, streams: ?@import("session").AppletStreams, peer: ?Peer) !u32 {
+pub fn run(source: Config.Source, command: ?[]const u8, connection: ?@import("session").PipeConnection, peer: ?Peer) !u32 {
+    const caller = if (connection) |p| p.caller else null;
+    const streams = if (connection) |p| p.streams else null;
     var client = if (peer) |p| p.process else null;
     const owners = Session.Owners{ .caller = caller, .client = client };
     try owners.check();
@@ -11208,7 +11213,7 @@ pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.
     defer state.mouse.deinit();
     state.view = try grid.Grid.init();
     defer state.view.deinit();
-    state.fallback_title = if (caller == null) wide("Termole") else wide("Termole Applet");
+    state.fallback_title = wide("Termole");
     const title = state.initialTitle();
     defer state.query.text.deinit(allocator);
     defer state.last_query.deinit(allocator);
@@ -11236,12 +11241,7 @@ pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.
     state.renderer = try Renderer.initConfigured(Metrics.forWindow(null, null, c.GetDpiForSystem(), .{}, &state.settings), &state.settings);
     defer state.renderer.deinit();
     const initial = state.renderer.metrics;
-    // Applets keep the usual line width but use a shorter task window.
-    // Apply the fallback only after TOML, script and CLI sizing have merged.
-    const launch_size = state.settings.initial_size orelse if (streams != null)
-        Config.WindowSize{ .unit = .chars, .width = 80, .height = 16 }
-    else
-        null;
+    const launch_size = state.settings.initial_size;
     const maximized = state.settings.initial_mode == .maximized;
     const style = frameStyle(&state.settings, maximized) | (if (maximized) @as(u32, c.WS_MAXIMIZE) else 0);
     const rect = try initial.framedRect(launch_size, frameStyle(&state.settings, false));
@@ -11293,12 +11293,12 @@ pub fn run(source: Config.Source, command: ?[]const u8, caller: ?std.os.windows.
     defer if (state.task != null) task.close();
     state.task = &task;
     try owners.check();
-    reportLog(peer, .info, if (streams == null) "terminal started" else "applet started");
+    reportLog(peer, .info, if (streams == null) "terminal started" else "pipe started");
     state.grid_cols = size.cols;
     state.grid_rows = size.rows;
     active = &state;
     defer active = null;
-    var entry = script.Entry{ .data = &state, .applet = streams != null, .info = Window.snapshotInfo, .text = Window.snapshotText, .post = Window.postCommand };
+    var entry = script.Entry{ .data = &state, .pipe = streams != null, .info = Window.snapshotInfo, .text = Window.snapshotText, .post = Window.postCommand };
     try state.scriptRuntime().attach(&entry);
     defer state.disconnect(&entry);
     try owners.check();
