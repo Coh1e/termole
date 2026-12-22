@@ -2,6 +2,23 @@
 
 在 Windows 10 1809 及以上 x64 系统上用 Zig 实现 foot 可迁移功能与 [设计索引](../design/README.md) 所列能力的超集。用户可以独立运行 Shell 和 TUI，也可以从桌面工作流使用 `--pipe` 启动交互程序，通过标准流交换数据并取得退出状态。
 
+## 发布 v0.2.4
+
+- [ ] 提交并推送本阶段改动，发布正式版并设为 Latest，仅上传 termole.exe。核对版本、交互式 Shell 和匿名下载哈希。
+
+## 清理旧工程并接入原生 Zig VT 核心
+
+- [x] 移除旧版自研 C/C++、SDK、CMake、专用测试与脚本。删除前逐文件校验本地备份，保留第三方运行库、源码与许可。
+- [x] 锁定上游 vt-1.0.1，直接导入 ghostty-vt。Zig 0.17.1 已通过 test-vt，包括原生流、输入、渲染、搜索、选区和 ConPTY 协议探针。首轮发现 OSC 66 发送整块缓冲区和设备属性回调缺失，已修复。
+- [x] 更新构建、设计说明、使用说明与内置许可。Debug、ReleaseSafe 分别运行 zig build test single，均为 104/104 步、459/459 项通过。ReleaseSafe 的 bin 目录只有 termole.exe（6,532,096 字节）。独立剪贴板测试普通权限创建窗口站失败（错误 5），同一 ReleaseSafe 测试程序经 UAC 提权后退出码为 0。
+
+## 修复交互式 Shell 的管道返回
+
+- [x] 用 v0.2.3 复现 CMD 无选择输出、Windows PowerShell 5.1 直接赋值为空且退出码未更新。控制台子系统修复 Shell 等待，外层控制台输出另由客户端转发。重定向到文件或管道时沿用原始句柄。
+- [x] 保留单 EXE 和 Windows 10 1809 x64 目标。Windows 11 24H2 及以上通过嵌入清单避免额外控制台。旧系统允许双击出现额外控制台，未实机验证。
+- [x] 新增 `test-shell`，从交互式 CMD 进入 Windows PowerShell 和可用的 PowerShell 7，直接检查结果行、空结果和退出码。可用时用 fzf 的 load:accept 自动确认。未加下游过滤。无父控制台启动时检查可见窗口与 AttachConsole 结果。
+- [x] 完整回归通过。几何测试先在同一窗口确认键盘队列可用。先前的搜索标题与热重载超时在最后两套完整回归中没有重现，未确认同一根因。
+
 ## 统一终端启动和管道参数
 
 - [x] 先验证普通 Shell。CMD、Windows PowerShell、PowerShell 7 和 WSL Bash 通过脚本发送命令、上方向键、Tab、Ctrl+C、多行输入和退出命令，核对历史、补全、输出与退出码 42。WSL 服务首次返回 E_UNEXPECTED，直接调用也失败，恢复后 Bash 复验通过。

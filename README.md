@@ -6,9 +6,9 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 从 v0.2.2 升级时，请将 `applet -- PROGRAM` 改为 `--pipe -e PROGRAM`。旧子命令已移除。脚本请改用 [termole.run 的管道选项](#从脚本启动管道任务)。
 
-## 下载并运行 v0.2.3
+## 下载并运行 v0.2.4
 
-[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.3/termole.exe)
+[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.4/termole.exe)
 
 只需下载这一个文件，双击即可打开默认 Shell。无需安装或解压。目标系统为 Windows 10 1809 及以上版本（x64），已在 Windows 11 x64 验证，Windows 10 1809 和早期 Windows 11 尚未实机验证。
 
@@ -22,13 +22,13 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 首次启动终端时，程序会在用户临时目录的 `Termole-ConPTY-1.25.261109001` 子目录中展开内嵌的微软运行库，加载前逐字节核对。缓存不可用时回退到系统 ConPTY，部分终端控制序列可能被系统拦截。
 
-交互式 CMD 需要等待进程结束时，请用 `start "" /wait termole.exe -- cmd.exe`。在 PowerShell 中可用 `(Start-Process .\termole.exe -ArgumentList "--","cmd.exe" -Wait -PassThru).ExitCode`。脚本调用管道任务时请直接启动进程，连接标准流并等待进程结束。
+v0.2.4 已修复管道结果丢失的问题，支持 CMD 和 PowerShell 直接等待进程并接收结果。Windows 11 24H2（内部版本 26100）及以上使用内嵌的[控制台分配策略](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy)，双击只打开 Termole 窗口。仍以 Windows 10 1809 x64 为最低目标，较旧系统双击时可能出现额外控制台。
 
-[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.3) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.3/docs/plan/parity/results.md)
+[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.4) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.4/docs/plan/parity/results.md)
 
 ## 构建和测试 Zig 版
 
-在 Windows x64 上使用 Zig 0.17.1，在仓库根目录执行以下 PowerShell 命令。首次构建需要联网获取 libghostty-vt 1.0.1。
+在 Windows x64 上使用 Zig 0.17.1，在仓库根目录执行以下 PowerShell 命令。首次构建需要联网获取 [libghostty-vt 1.0.1 源码](https://github.com/ghostty-org/ghostty/tree/vt-1.0.1) 及其依赖。构建直接使用原生 Zig 模块 `ghostty-vt`，版本及哈希见 [build.zig.zon](build.zig.zon)。
 
 ~~~powershell
 zig build single -Doptimize=ReleaseSafe -p zig-single
@@ -54,6 +54,7 @@ zig build terminfo "-Dtic=C:\Program Files\Git\usr\bin\tic.exe" -p zig-info
 - `zig build test-input` 检查日志自动着色、URL 标签、正则匹配、高精度滚轮的累积和方向切换。键盘测试向窗口处理函数传入固定的修饰键状态和按键消息，由真实 ConPTY 子进程核对收到的字节。完整测试已包含这些用例，请分开运行两个命令，以免窗口争抢焦点。
 - `zig build test-script` 检查 QuickJS 模块、脚本重载、事件、定时器、外部进程和本地 HTTP 请求。
 - `zig build test-render` 用 Direct2D 在内存位图中检查文字压缩、矩形选区、链接下划线和 Sixel 边界，覆盖开启和关闭伽马校正两种设置。该测试不涉及桌面合成和窗口呈现。
+- `zig build test-shell` 在隔离桌面验证交互式 CMD 直接输出、PowerShell 直接赋值与退出码。默认使用系统 findstr，PATH 中有 pwsh 或 fzf 时也覆盖相应程序。在 Windows 11 24H2 及以上还检查无父控制台启动未分配额外控制台。
 - `zig build test-hosted` 在独立的 Windows 桌面上启动真实窗口和子进程，检查 Server 会话隔离、管道任务双向字节流、热重载、Pipe、搜索和脚本控制。确认框、系统菜单和键盘移动窗口都在该桌面内操作，不切换用户桌面。此步骤不检查渲染像素。
 - `zig build test-pipe-reload` 启动两个管道任务，连续重载脚本两次，核对任务 ID、二进制输出、写入完成通知、EOF、诊断和退出码。每次执行都会重新启动测试进程。
 
@@ -217,10 +218,18 @@ Termole 还会回答下列到达 VT 核心的查询。ConPTY 可能自行回答�
 
 交互式 Shell 使用 `termole -e pwsh.exe`。即使调用方重定向标准流，Shell 仍连接终端。只有显式指定 `--pipe` 才把调用方的输入和输出交给程序。必须指定程序，不能与 `-H` 或 `-N` 合用。`--stderr` 仅可配合 `--pipe`。程序名可以直接写在选项后，也可用 `-e` 或 `--` 引出。
 
-将 `fzf.exe` 加入 PATH 后，可以执行以下命令，点击候选项再按 Enter 取得结果。
+将 `fzf.exe` 加入 PATH，在下载的 `termole.exe` 所在目录执行以下命令，选择后按 Enter。默认 CMD 直接显示结果。
+
+~~~cmd
+(for /L %i in (1,1,100) do @echo %i) | .\termole.exe --pipe -e fzf.exe
+~~~
+
+也可在 CMD 输入 `powershell`，再在 PowerShell 中取得选择结果和退出码。
 
 ~~~powershell
-1..20 | ForEach-Object { "item-$_" } | .\zig-out\bin\termole.exe --pipe -e fzf.exe --layout=reverse --no-info --no-sort
+$result = 1..1000 | .\termole.exe --pipe -W 60x15 -T "选择数字" -e fzf.exe --layout=reverse
+"你选择了：$result"
+"退出码：$LASTEXITCODE"
 ~~~
 
 开发管道任务时，用 `stdin` 读取调用方输入，用 `stdout` 返回原始字节。调用方可以边写边读，关闭输入后仍可继续接收结果。程序可通过 `CONIN$` 读取窗口按键，默认用 `stderr` 绘制界面。若使用 `--pipe --stderr -e PROGRAM` 将程序的 `stderr` 也重定向给调用方，请改用 `CONOUT$` 绘制界面。Termole 自身的诊断写入调用方的 `stderr`。
@@ -1210,39 +1219,4 @@ termole.bind("F9", () => termole.setWindowMode("windowed"));
 
 例如，PowerShell 可以把文件名交给 fzf。Termole 提供交互窗口，fzf 负责搜索和选择。选定文件后，PowerShell 拿到路径，可以继续打开编辑器或执行其他操作。
 
-## 试用旧版 v0.1.1
-
-从 [v0.1.1](https://github.com/Coh1e/termole/releases/tag/v0.1.1) 下载 Windows x64 便携 ZIP，解压后在含有 `bin` 和 `share` 的目录打开 Windows PowerShell 5.1。运行以下命令启动默认 Shell。
-
-~~~powershell
-.\bin\termole.exe
-~~~
-
-要试用文件选择示例，请先安装 [fzf](https://github.com/junegunn/fzf)，把 `fzf.exe` 所在目录加入 `PATH`。回到解压目录运行以下命令。
-
-~~~powershell
-fzf --version
-$file = .\share\termole\examples\select-file.ps1 -Directory .
-$file
-~~~
-
-输入文件名的一部分筛选当前目录的文件。按 Enter 确认后，脚本返回完整路径。按 Esc 取消。
-
-## 从源码构建旧版
-
-准备 x64 MinGW-w64（GCC、G++、windres）、MSYS2 make 和 CMake 3.28 或更新版本。将便携 CMake 解压到 `.local/toolchains/cmake/`，确保版本子目录下有 `bin/cmake.exe`，或设置 `TERMOLE_CMAKE` 指向已有的 `cmake.exe`。仓库脚本无需将 CMake 加入 `PATH`。
-
-在仓库根目录运行以下 PowerShell 命令。按实际安装位置调整 MinGW-w64 前缀。
-
-~~~powershell
-$env:MINGW_PREFIX = "C:/msys64/mingw64"
-$env:PATH = "$env:MINGW_PREFIX/bin;$env:PATH"
-.\scripts\cmake.ps1 --workflow --preset windows-mingw
-.\.local\build\msys-debug\bin\termole.exe
-~~~
-
-## Zig 版方向
-
-新版默认独立运行，也可由 Server 托管多个单终端窗口。所有终端 共享 libghostty-vt 与 Windows 原生渲染。常用设置通过 TOML 调整，深度定制可启用 QuickJS，使用 JavaScript 控制窗口、会话和交互行为。
-
-[设计与验收标准](https://github.com/Coh1e/termole/blob/v0.2.3/docs/design/README.md) · [开发与验证规则](https://github.com/Coh1e/termole/blob/v0.2.3/AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+[设计索引](docs/design/README.md) · [开发与验证规则](AGENTS.md) · [项目许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

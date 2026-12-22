@@ -2,21 +2,21 @@ const c = @import("ghostty");
 const std = @import("std");
 const Mouse = @This();
 
-encoder: c.GhosttyMouseEncoder,
-event: c.GhosttyMouseEvent,
+size: @FieldType(c.input.MouseEncodeOptions, "size") = undefined,
+
 last: [128]u8 = undefined,
 last_len: usize = 0,
 
 pub const Button = enum(c_uint) {
-    left = c.GHOSTTY_MOUSE_BUTTON_LEFT,
-    right = c.GHOSTTY_MOUSE_BUTTON_RIGHT,
-    middle = c.GHOSTTY_MOUSE_BUTTON_MIDDLE,
-    wheel_up = c.GHOSTTY_MOUSE_BUTTON_FOUR,
-    wheel_down = c.GHOSTTY_MOUSE_BUTTON_FIVE,
-    wheel_left = c.GHOSTTY_MOUSE_BUTTON_SIX,
-    wheel_right = c.GHOSTTY_MOUSE_BUTTON_SEVEN,
-    side = c.GHOSTTY_MOUSE_BUTTON_EIGHT,
-    extra = c.GHOSTTY_MOUSE_BUTTON_NINE,
+    left = @backingInt(c.input.MouseButton.left),
+    right = @backingInt(c.input.MouseButton.right),
+    middle = @backingInt(c.input.MouseButton.middle),
+    wheel_up = @backingInt(c.input.MouseButton.four),
+    wheel_down = @backingInt(c.input.MouseButton.five),
+    wheel_left = @backingInt(c.input.MouseButton.six),
+    wheel_right = @backingInt(c.input.MouseButton.seven),
+    side = @backingInt(c.input.MouseButton.eight),
+    extra = @backingInt(c.input.MouseButton.nine),
 };
 
 // Drag reports belong to the oldest button still down. Wheel events are
@@ -69,85 +69,56 @@ pub const Event = struct {
     }
 };
 
-fn check(result: c.GhosttyResult) !void {
-    if (result != c.GHOSTTY_SUCCESS) return error.MouseEncodingFailed;
-}
-
 pub fn init() !Mouse {
-    var encoder: c.GhosttyMouseEncoder = null;
-    try check(c.ghostty_mouse_encoder_new(null, &encoder));
-    errdefer c.ghostty_mouse_encoder_free(encoder);
-    var event: c.GhosttyMouseEvent = null;
-    try check(c.ghostty_mouse_event_new(null, &event));
-    return .{ .encoder = encoder, .event = event };
+    return .{};
 }
-
 pub fn deinit(self: *Mouse) void {
-    c.ghostty_mouse_event_free(self.event);
-    c.ghostty_mouse_encoder_free(self.encoder);
     self.* = undefined;
 }
 
 pub fn resize(self: *Mouse, cols: u16, rows: u16, width: u16, height: u16) !void {
     self.last_len = 0;
     if (cols == 0 or rows == 0 or width == 0 or height == 0) return error.InvalidGeometry;
-    const size = c.GhosttyMouseEncoderSize{
-        .size = @sizeOf(c.GhosttyMouseEncoderSize),
-        .screen_width = @as(u32, cols) * width,
-        .screen_height = @as(u32, rows) * height,
-        .cell_width = width,
-        .cell_height = height,
-    };
-    try check(c.ghostty_mouse_encoder_set(self.encoder, c.GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size));
-    try check(c.ghostty_mouse_encoder_reset(self.encoder));
+    self.size = .{ .screen = .{ .width = @as(u32, cols) * width, .height = @as(u32, rows) * height }, .cell = .{ .width = width, .height = height }, .padding = .{} };
 }
 
-pub fn trackingEnabled(terminal: c.GhosttyTerminal) !bool {
-    var tracking = false;
-    try check(c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &tracking));
-    return tracking;
+pub fn trackingEnabled(terminal: *c.Terminal) !bool {
+    return terminal.modes.get(.mouse_event_x10) or terminal.modes.get(.mouse_event_normal) or terminal.modes.get(.mouse_event_button) or terminal.modes.get(.mouse_event_any);
 }
 
-fn modeEnabled(terminal: c.GhosttyTerminal, number: u16) !bool {
-    var mode = c.GhosttyTerminalModeConfig{ .mode = c.ghostty_mode_new(number, false) };
-    try check(c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_MODE, &mode));
-    return mode.value;
+fn modeEnabled(terminal: *c.Terminal, number: u16) !bool {
+    return terminal.modes.get(c.modes.modeFromInt(number, false) orelse return false);
 }
 
 // null delegates to local selection/scrolling. An empty report is consumed.
-pub fn encode(self: *Mouse, terminal: c.GhosttyTerminal, input: Event, buf: []u8) !?[]const u8 {
+pub fn encode(self: *Mouse, terminal: *c.Terminal, input: Event, buf: []u8) !?[]const u8 {
     const tracking = try trackingEnabled(terminal);
     if (!tracking or input.action != .motion) self.last_len = 0;
     if (!tracking) return null;
-    try check(c.ghostty_mouse_encoder_set_from_terminal(self.encoder, terminal));
+    var opts = c.input.MouseEncodeOptions.fromTerminal(terminal, self.size);
     const pressed = input.action != .release and input.button != null;
-    try check(c.ghostty_mouse_encoder_set(self.encoder, c.GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &pressed));
-    try check(c.ghostty_mouse_event_set_action(self.event, switch (input.action) {
-        .press => c.GHOSTTY_MOUSE_ACTION_PRESS,
-        .release => c.GHOSTTY_MOUSE_ACTION_RELEASE,
-        .motion => c.GHOSTTY_MOUSE_ACTION_MOTION,
-    }));
-    if (input.button) |button| {
-        try check(c.ghostty_mouse_event_set_button(self.event, @backingInt(button)));
-    } else try check(c.ghostty_mouse_event_clear_button(self.event));
-    var flags: c.GhosttyMods = 0;
-    if (input.ctrl) flags |= c.GHOSTTY_MODS_CTRL;
-    if (input.alt) flags |= c.GHOSTTY_MODS_ALT;
-    if (input.shift) flags |= c.GHOSTTY_MODS_SHIFT;
+    opts.any_button_pressed = pressed;
+    var flags = c.input.KeyMods{ .ctrl = input.ctrl, .shift = input.shift, .alt = input.alt };
+
     const pixels = try modeEnabled(terminal, 1016);
     // Classic and urxvt releases use a fixed button code of 3. SGR keeps
     // the original button and modifiers and changes the final byte to 'm'.
-    if (input.action == .release and flags != 0 and !pixels and !try modeEnabled(terminal, 1006) and !try modeEnabled(terminal, 1005)) flags = 0;
-    try check(c.ghostty_mouse_event_set_mods(self.event, flags));
+    if (input.action == .release and !pixels and !try modeEnabled(terminal, 1006) and !try modeEnabled(terminal, 1005)) flags = .{};
+
     // libghostty-vt 1.0.1 converts cell coordinates to one-based positions
     // but emits SGR pixel coordinates verbatim.
     const offset: u32 = @intFromBool(pixels);
-    try check(c.ghostty_mouse_event_set_position(self.event, .{
+    var w = std.Io.Writer.fixed(buf);
+    try c.input.encodeMouse(&w, .{ .action = switch (input.action) {
+        .press => .press,
+        .release => .release,
+        .motion => .motion,
+    }, .button = if (input.button) |b| @fromBackingInt(@intCast(@backingInt(b))) else null, .mods = flags, .pos = .{
         .x = @floatFromInt(@as(u32, @intCast(@max(0, input.x))) + offset),
         .y = @floatFromInt(@as(u32, @intCast(@max(0, input.y))) + offset),
-    }));
-    var n: usize = 0;
-    try check(c.ghostty_mouse_encoder_encode(self.encoder, self.event, buf.ptr, buf.len, &n));
+    } }, opts);
+    const n = w.end;
+
     if (input.action == .motion and n <= self.last.len) {
         if (std.mem.eql(u8, self.last[0..self.last_len], buf[0..n])) return &.{};
         @memcpy(self.last[0..n], buf[0..n]);

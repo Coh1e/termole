@@ -2,6 +2,29 @@ const std = @import("std");
 const c = @import("sdk");
 const Child = std.process.Child;
 
+// Like Explorer, start with no parent console and no CREATE_NO_WINDOW or
+// DETACHED_PROCESS flags. A hidden console would still allow AttachConsole.
+fn checkConsoleAllocation(a: std.mem.Allocator, exe: []const u8) !void {
+    if (std.os.windows.peb().OSBuildNumber < 26100) return;
+    if (c.FreeConsole() == 0) return error.DetachFailed;
+    const path = try std.unicode.utf8ToUtf16LeAllocZ(a, exe);
+    var startup = std.mem.zeroes(c.STARTUPINFOW);
+    startup.cb = @sizeOf(c.STARTUPINFOW);
+    var proc: c.PROCESS_INFORMATION = undefined;
+    if (c.CreateProcessW(path.ptr, null, null, null, 0, 0, null, null, &startup, &proc) == 0) return error.StartTerminal;
+    defer _ = c.CloseHandle(proc.hThread);
+    defer _ = c.CloseHandle(proc.hProcess);
+    errdefer _ = c.TerminateProcess(proc.hProcess, 1);
+    const hwnd = try windows(proc.dwProcessId, 1);
+    if (c.AttachConsole(proc.dwProcessId) != 0) {
+        _ = c.FreeConsole();
+        return error.UnexpectedConsole;
+    }
+    if (c.GetLastError() != c.ERROR_INVALID_HANDLE) return error.ConsoleProbeFailed;
+    if (c.PostMessageW(hwnd, c.WM_CLOSE, 0, 0) == 0 or c.WaitForSingleObject(proc.hProcess, 10000) != 0)
+        return error.CloseTimeout;
+}
+
 fn windows(pid: u32, count: usize) !c.HWND {
     for (0..500) |_| {
         var previous: c.HWND = null;
@@ -666,7 +689,7 @@ fn checkWindowKeys(hwnd: c.HWND) !void {
         .{ c.VK_F7, .fullscreen },
         .{ c.VK_F6, .maximized },
         .{ c.VK_F6, .normal },
-        .{ c.VK_F5, .minimized },
+        .{ c.VK_F9, .minimized },
         .{ 0, .normal },
     }, 0..) |step, index| {
         if (step[0] == 0) {
@@ -703,7 +726,7 @@ fn checkLaunchGeometry(io: std.Io, a: std.mem.Allocator, exe: []const u8, pid: [
     {
         defer file.close(io);
         try file.writeStreamingAll(io, "[main]\ninitial-window-size-pixels='643x359'\ninitial-window-mode='windowed'\n" ++
-            "[key-bindings]\nminimize='F5'\nmaximize='F6'\nfullscreen='F7'\nquit='F8'\n");
+            "[key-bindings]\nsearch-start='F5'\nminimize='F9'\nmaximize='F6'\nfullscreen='F7'\nquit='F8'\n");
     }
     const config = try dir.realPathFileAlloc(io, path, a);
     const Mode = enum { normal, maximized, fullscreen };
@@ -752,6 +775,9 @@ fn checkLaunchGeometry(io: std.Io, a: std.mem.Allocator, exe: []const u8, pid: [
                 return error.LaunchPixels;
             }
             if (mode == .normal) {
+                // A visible HWND alone doesn't prove the keyboard loop is ready.
+                // Wait for a reversible round trip before the first toggle.
+                try checkKeyQueue(owner, hwnd, "geometry-probe");
                 try checkWindowKeys(hwnd);
                 try reloadKey(hwnd, c.VK_F8);
             } else if (c.PostMessageW(hwnd, c.WM_CLOSE, 0, 0) == 0) return error.CloseTimeout;
@@ -1548,6 +1574,27 @@ pub fn main(init: std.process.Init) !void {
         defer _ = c.CloseHandle(proc.hProcess);
         var code: u32 = 0;
         if (c.WaitForSingleObject(proc.hProcess, c.INFINITE) != 0 or c.GetExitCodeProcess(proc.hProcess, &code) == 0 or code != 0) return error.DriverFailed;
+        return;
+    }
+    if (std.mem.eql(u8, first_arg, "--shell-driver")) {
+        const dir = std.Io.Dir.cwd();
+        const app = try dir.realPathFileAlloc(io, args.next() orelse return error.MissingExecutable, a);
+        const script = try dir.realPathFileAlloc(io, args.next() orelse return error.MissingScript, a);
+        const path = std.fs.path.dirname(app).?;
+        var env = try init.environ_map.clone(a);
+        try env.put("APPDATA", path);
+        try env.put("FZF_DEFAULT_OPTS", "");
+        try env.put("FZF_DEFAULT_OPTS_FILE", "");
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ app, "-W", "132x40", "--script", script, "-e", "cmd.exe", "/d" },
+            .cwd = .{ .path = path },
+            .environ_map = &env,
+        });
+        defer child.kill(io);
+        if (c.WaitForSingleObject(child.id.?, 60000) != 0) return error.ShellTimeout;
+        const status = try child.wait(io);
+        if (status != .exited or status.exited != 42) return error.ShellPipeFailed;
+        try checkConsoleAllocation(a, app);
         return;
     }
     if (std.mem.eql(u8, first_arg, "--stream-driver")) {

@@ -14,33 +14,24 @@ pub fn build(b: *std.Build) void {
     compile_info.addFileArg(b.path("third_party/foot/foot.info"));
     const install_info = b.addInstallDirectory(.{ .source_dir = database, .install_dir = .prefix, .install_subdir = "share/terminfo" });
     b.step("terminfo", "Compile and install foot and foot-direct under the build prefix").dependOn(&install_info.step);
-    const root = b.dependency("ghostty", .{}).path("");
+    const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false });
     b.installFile("LICENSE", "LICENSE");
     b.installFile("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md");
     b.installFile("README.md", "README.md");
     b.installFile("third_party/libghostty-vt/LICENSE", "licenses/libghostty-vt.txt");
-    const headers = b.addTranslateC(.{
-        .root_source_file = root.path(b, "include/ghostty/vt.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    headers.addIncludePath(root.path(b, "include"));
-    headers.defineCMacro("GHOSTTY_STATIC", "1");
     const vt = b.createModule(.{
         .root_source_file = b.path("src/vt.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    vt.addImport("ghostty", headers.createModule());
+    vt.addImport("ghostty", ghostty.module("ghostty-vt"));
     const metadata = b.addOptions();
     metadata.addOption([]const u8, "version", @import("build.zig.zon").version);
     const package_version = std.SemanticVersion.parse(@import("build.zig.zon").version) catch @panic("Invalid package version");
     metadata.addOption([]const u8, "firmware", b.fmt("{d:0>2}{d:0>2}{d:0>2}", .{ package_version.major, package_version.minor, package_version.patch }));
     const metadata_module = metadata.createModule();
     vt.addImport("metadata", metadata_module);
-    vt.addObjectFile(root.path(b, "lib/ghostty-vt-static.lib"));
-    vt.linkSystemLibrary("ntdll", .{});
     vt.linkSystemLibrary("bcrypt", .{});
     // Windows 10 1809 ships the ICU common API in icuuc.dll.
     const icu_def = b.addWriteFiles().add("icuuc.def", "LIBRARY icuuc.dll\nEXPORTS\nu_charType\nu_hasBinaryProperty\nu_isupper\nu_islower\nu_foldCase\nu_toupper\nubrk_open\nubrk_next\nubrk_close\n");
@@ -70,6 +61,7 @@ pub fn build(b: *std.Build) void {
 
     const app = b.addExecutable(.{
         .name = "termole",
+        .win32_manifest = b.path("src/termole.manifest"),
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -367,15 +359,33 @@ pub fn build(b: *std.Build) void {
         step.expectStdErrEqual("");
     }
     b.step("test-hosted", "Run Server, redirected streams and text pipe integration checks without pixel capture").dependOn(&hosted_io.step);
+    const shells = b.addRunArtifact(hosted);
+    shells.has_side_effects = true;
+    shells.addArg("--isolated");
+    shells.addArtifactArg(hosted);
+    shells.addArg("--shell-driver");
+    shells.addArtifactArg(app);
+    shells.addFileArg(b.path("tests/shell-pipe.js"));
+    shells.expectExitCode(0);
+    shells.expectStdOutEqual("");
+    shells.expectStdErrEqual("");
+    b.step("test-shell", "Verify direct CMD and interactive PowerShell pipe results").dependOn(&shells.step);
+    test_step.dependOn(&shells.step);
     test_step.dependOn(&hosted_check.step);
     test_step.dependOn(&hosted_io.step);
     for ([_][]const u8{ "winhttp", "ws2_32", "user32", "imm32", "ole32", "advapi32", "shell32", "d2d1", "dwrite", "d3d11", "dxguid", "shcore", "dwmapi", "gdi32" }) |lib| app.root_module.linkSystemLibrary(lib, .{});
     b.installArtifact(app);
-    app.subsystem = .windows;
+    // Shells decide whether to wait from the PE header before main runs.
+    // The embedded policy suppresses console allocation for Explorer launches.
+    app.subsystem = .console;
     b.step("single", "Install the standalone Termole executable only").dependOn(&b.addInstallFile(app.getEmittedBin(), "bin/termole.exe").step);
     app.root_module.addAnonymousImport("console-license", .{ .root_source_file = b.path(conpty ++ "LICENSE") });
     app.root_module.addAnonymousImport("project-license", .{ .root_source_file = b.path("LICENSE") });
     app.root_module.addAnonymousImport("notices", .{ .root_source_file = b.path("THIRD_PARTY_NOTICES.md") });
+    inline for (.{ "uucode-LICENSE.md", "LICENSE_Bjoern_Hoehrmann", "LICENSE_unicode", "wuffs-LICENSE-MIT" }) |file| {
+        b.installFile("third_party/libghostty-vt/" ++ file, "licenses/" ++ file);
+        app.root_module.addAnonymousImport(file, .{ .root_source_file = b.path("third_party/libghostty-vt/" ++ file) });
+    }
     app.root_module.addAnonymousImport("vt-license", .{ .root_source_file = b.path("third_party/libghostty-vt/LICENSE") });
     app.root_module.addAnonymousImport("js-license", .{ .root_source_file = js.path(b, "LICENSE") });
     app.root_module.addAnonymousImport("toml-license", .{ .root_source_file = toml.path(b, "LICENSE") });

@@ -1,7 +1,7 @@
 const c = @import("ghostty");
 const std = @import("std");
 
-pub const Rgb = c.GhosttyColorRgb;
+pub const Rgb = c.color.RGB;
 pub const Intensity = struct {
     bold: enum { off, blend, palette } = .off,
     bold_amount: f32 = 1.3,
@@ -41,18 +41,18 @@ pub const Intensity = struct {
     }
 };
 pub const Underline = enum(u8) {
-    none = c.GHOSTTY_SGR_UNDERLINE_NONE,
-    single = c.GHOSTTY_SGR_UNDERLINE_SINGLE,
-    double = c.GHOSTTY_SGR_UNDERLINE_DOUBLE,
-    curly = c.GHOSTTY_SGR_UNDERLINE_CURLY,
-    dotted = c.GHOSTTY_SGR_UNDERLINE_DOTTED,
-    dashed = c.GHOSTTY_SGR_UNDERLINE_DASHED,
+    none,
+    single,
+    double,
+    curly,
+    dotted,
+    dashed,
 };
 pub const CursorStyle = enum(c_int) {
-    beam = c.GHOSTTY_CURSOR_STYLE_BAR,
-    block = c.GHOSTTY_CURSOR_STYLE_BLOCK,
-    underline = c.GHOSTTY_CURSOR_STYLE_UNDERLINE,
-    hollow = c.GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW,
+    beam,
+    block,
+    underline,
+    hollow,
 };
 // Only the terminal writer appends. Frame snapshots pin an immutable prefix
 // so finish() can run after the session lock is released, even across RIS.
@@ -173,9 +173,10 @@ pub const Grid = struct {
 
     marker: ?[Sized.marker_len]u8 = null,
     columns: u16 = std.math.maxInt(u16),
-    state: c.GhosttyRenderState = null,
-    rows: c.GhosttyRenderStateRowIterator = null,
-    cells: c.GhosttyRenderStateRowCells = null,
+    state: c.RenderState = .empty,
+    cells: std.MultiArrayList(c.RenderState.Cell).Slice = undefined,
+    x_index: usize = 0,
+
     background: Rgb = .{},
     background_alpha: ?f32 = null,
     reverse_colors: bool = false,
@@ -189,7 +190,7 @@ pub const Grid = struct {
 
     cursor_color: ?Rgb = null,
     jump_colors: [2]Rgb = .{ .{}, .{} },
-    scrollbar: c.GhosttyTerminalScrollbar = .{},
+    scrollbar: c.PageList.Scrollbar = .{ .total = 0, .offset = 0, .len = 0 },
     indicator_fg: Rgb = .{},
     search_match: [2]Rgb = .{ .{}, .{} },
     search_miss: [2]Rgb = .{ .{}, .{} },
@@ -215,56 +216,40 @@ pub const Grid = struct {
     }
 
     pub fn init() !Grid {
-        var grid = Grid{};
-        errdefer grid.deinit();
-        try check(c.ghostty_render_state_new(null, &grid.state));
-        try check(c.ghostty_render_state_row_iterator_new(null, &grid.rows));
-        try check(c.ghostty_render_state_row_cells_new(null, &grid.cells));
-        return grid;
+        return .{};
     }
 
     pub fn deinit(self: *Grid) void {
         self.snapshot(null);
-        if (self.cells != null) c.ghostty_render_state_row_cells_free(self.cells);
-        if (self.rows != null) c.ghostty_render_state_row_iterator_free(self.rows);
-        if (self.state != null) c.ghostty_render_state_free(self.state);
-    }
-
-    fn check(result: c.GhosttyResult) !void {
-        if (result != c.GHOSTTY_SUCCESS) return error.RenderState;
+        self.state.deinit(std.heap.page_allocator);
     }
 
     // Only the first phase touches the live terminal.
-    pub fn begin(self: *Grid, terminal: c.GhosttyTerminal) !void {
+    pub fn begin(self: *Grid, terminal: *c.Terminal) !void {
         if (self.configured_fg != null or self.configured_bg != null) {
-            var reverse = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_REVERSE_COLORS };
-            try check(c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_MODE, &reverse));
-            self.reverse_colors = reverse.value;
+            self.reverse_colors = terminal.modes.get(.reverse_colors);
         }
         self.dec_cursor_blink = false;
         self.hollow_block = false;
-        try check(c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_SCROLLBAR, &self.scrollbar));
-        try check(c.ghostty_render_state_begin_update(self.state, terminal));
+        self.scrollbar = terminal.screens.active.pages.scrollbar();
+        try self.state.beginUpdate(std.heap.page_allocator, terminal);
     }
 
-    fn color(self: *Grid, key: c.GhosttyRenderStateRowCellsData, fallback: Rgb) !Rgb {
-        var rgb: Rgb = undefined;
-        const result = c.ghostty_render_state_row_cells_get(self.cells, key, &rgb);
-        if (result == c.GHOSTTY_NO_VALUE) return fallback;
-        try check(result);
-        return rgb;
+    fn clusterBytes(self: *Grid, x: usize, scratch: []u8, arena: ?std.mem.Allocator) ![]const u8 {
+        const raw = self.cells.items(.raw)[x];
+        if (!raw.hasText()) return &.{};
+        const rest = if (raw.hasGrapheme()) self.cells.items(.grapheme)[x] else &.{};
+        const cap = 4 * (1 + rest.len);
+        const bytes = if (cap <= scratch.len) scratch else if (arena) |a| try a.alloc(u8, cap) else return &.{};
+        var n: usize = try std.unicode.utf8Encode(raw.codepoint(), bytes);
+        for (rest) |cp| n += try std.unicode.utf8Encode(cp, bytes[n..]);
+        return bytes[0..n];
     }
 
     fn cluster(self: *Grid, arena: std.mem.Allocator, forced: *u16, spacer: *bool) ![]const u16 {
         var scratch: [64]u8 = undefined;
-        var buf = c.GhosttyBuffer{ .ptr = &scratch, .cap = scratch.len };
-        const key = c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8;
-        const result = c.ghostty_render_state_row_cells_get(self.cells, key, &buf);
-        if (result == c.GHOSTTY_OUT_OF_SPACE) {
-            buf.ptr = (try arena.alloc(u8, buf.len)).ptr;
-            buf.cap = buf.len;
-            try check(c.ghostty_render_state_row_cells_get(self.cells, key, &buf));
-        } else try check(result);
+        const buf = try self.clusterBytes(self.x_index, &scratch, arena);
+
         if (buf.len == 0) return &.{};
         if (self.marker) |*marker| if (std.mem.startsWith(u8, buf.ptr[0..buf.len], marker)) {
             const sized = Sized.decode(buf.ptr[0..buf.len], self.items);
@@ -276,12 +261,9 @@ pub const Grid = struct {
     }
 
     fn sizedWidthAt(self: *Grid, x: u16) !?u16 {
-        try check(c.ghostty_render_state_row_cells_select(self.cells, x));
         var scratch: [Sized.max_len]u8 = undefined;
-        var buf = c.GhosttyBuffer{ .ptr = &scratch, .cap = scratch.len };
-        const result = c.ghostty_render_state_row_cells_get(self.cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &buf);
-        if (result == c.GHOSTTY_OUT_OF_SPACE) return null;
-        try check(result);
+        const buf = try self.clusterBytes(x, &scratch, null);
+
         if (!std.mem.startsWith(u8, scratch[0..buf.len], &self.marker.?)) return null;
         return Sized.decode(scratch[0..buf.len], self.items).columns;
     }
@@ -309,28 +291,27 @@ pub const Grid = struct {
 
     // All returned text and glyphs are owned by the frame arena.
     pub fn finish(self: *Grid, arena: std.mem.Allocator) ![]Glyph {
-        try check(c.ghostty_render_state_end_update(self.state));
-        try check(c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_COLS, &self.columns));
-        try check(c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE, &self.cursor_style));
+        self.state.endUpdate();
+        self.columns = self.state.cols;
+        self.cursor_style = @fromBackingInt(@intCast(@backingInt(self.state.cursor.visual_style)));
+
         if (self.hollow_block and self.cursor_style == .block) self.cursor_style = .hollow;
-        try check(c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING, &self.cursor_blink));
+        self.cursor_blink = self.state.cursor.blinking;
         self.cursor_blink = self.cursor_blink or self.dec_cursor_blink;
-        var cursor: Rgb = undefined;
-        const result = c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR, &cursor);
-        if (result != c.GHOSTTY_NO_VALUE) try check(result);
-        self.cursor_color = if (result == c.GHOSTTY_SUCCESS) cursor else null;
-        try check(c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_COLOR_BACKGROUND, &self.background));
-        try check(c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_COLOR_FOREGROUND, &self.foreground));
+        self.cursor_color = self.state.colors.cursor;
+        self.background = self.state.colors.background;
+        self.foreground = self.state.colors.foreground;
+
         // Preserve explicit defaults when ConPTY initializes the screen colors.
         // Ghostty already reverses its own defaults. Match that order for overrides.
         const fg_override = if (self.reverse_colors) self.configured_bg else self.configured_fg;
         const bg_override = if (self.reverse_colors) self.configured_fg else self.configured_bg;
         if (fg_override) |fg| self.foreground = fg;
         if (bg_override) |bg| self.background = bg;
-        try check(c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, @ptrCast(&self.rows)));
+
         var glyphs: std.ArrayList(Glyph) = .empty;
-        var palette: [256]Rgb = undefined;
-        try check(c.ghostty_render_state_get(self.state, c.GHOSTTY_RENDER_STATE_DATA_COLOR_PALETTE, &palette));
+        const palette = self.state.colors.palette;
+
         // Overlay defaults and indexed glyphs must use the same snapshot,
         // including OSC palette overrides received since the last reload.
         self.jump_colors = .{ palette[0], palette[3] };
@@ -341,44 +322,41 @@ pub const Grid = struct {
         self.last_selected_row = null;
         self.has_blink = false;
         var y: u16 = 0;
-        while (c.ghostty_render_state_row_iterator_next(self.rows)) : (y += 1) {
-            var row: c.GhosttyRow = undefined;
-            var has_links = false;
-            try check(c.ghostty_render_state_row_get(self.rows, c.GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &row));
-            try check(c.ghostty_row_get(row, c.GHOSTTY_ROW_DATA_HYPERLINK, &has_links));
-            var range = c.GhosttyRenderStateRowSelection{ .size = @sizeOf(c.GhosttyRenderStateRowSelection) };
-            const status = c.ghostty_render_state_row_get(self.rows, c.GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &range);
-            if (status != c.GHOSTTY_NO_VALUE) try check(status);
-            if (status == c.GHOSTTY_SUCCESS) self.last_selected_row = y;
-            try check(c.ghostty_render_state_row_get(self.rows, c.GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, @ptrCast(&self.cells)));
-            if (status == c.GHOSTTY_SUCCESS and self.marker != null) {
-                range.start_x = try self.selectionEdge(range.start_x, true, self.columns);
-                range.end_x = try self.selectionEdge(range.end_x, false, self.columns);
-                try check(c.ghostty_render_state_row_get(self.rows, c.GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, @ptrCast(&self.cells)));
+        while (y < self.state.rows) : (y += 1) {
+            self.cells = self.state.row_data.items(.cells)[y].slice();
+            const selection = self.state.row_data.items(.selection)[y];
+            var range = selection orelse [2]u16{ 0, 0 };
+            if (selection != null) self.last_selected_row = y;
+            if (selection != null and self.marker != null) {
+                range[0] = try self.selectionEdge(range[0], true, self.columns);
+                range[1] = try self.selectionEdge(range[1], false, self.columns);
             }
             var x: u16 = 0;
             var head: ?usize = null;
             var remaining: u16 = 0;
-            while (c.ghostty_render_state_row_cells_next(self.cells)) : (x += 1) {
-                var style: c.GhosttyStyle = undefined;
-                try check(c.ghostty_render_state_row_cells_get(self.cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style));
-                var fg = try self.color(c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, self.foreground);
-                var bg: Rgb = undefined;
-                const bg_status = c.ghostty_render_state_row_cells_get(self.cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg);
-                if (bg_status == c.GHOSTTY_NO_VALUE) bg = self.background else try check(bg_status);
-                const inverted = style.flags & c.GHOSTTY_STYLE_FLAG_INVERSE != 0;
+            while (x < self.columns) : (x += 1) {
+                self.x_index = x;
+                const raw = self.cells.items(.raw)[x];
+                const style = if (raw.hasStyling()) self.cells.items(.style)[x] else c.Style{};
+                var fg = switch (style.fg_color.value()) {
+                    .none => self.foreground,
+                    .rgb => |rgb| rgb,
+                    .palette => |idx| palette[idx],
+                };
+                const background = style.bg(&raw, &palette);
+                var bg = background orelse self.background;
+                const inverted = style.flags.inverse;
+
                 if (inverted) std.mem.swap(Rgb, &fg, &bg);
-                var selected = status == c.GHOSTTY_SUCCESS and x >= range.start_x and x <= range.end_x;
-                var raw: c.GhosttyCell = undefined;
-                var width: c.GhosttyCellWide = undefined;
-                try check(c.ghostty_render_state_row_cells_get(self.cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw));
-                try check(c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_WIDE, &width));
+                var selected = selection != null and x >= range[0] and x <= range[1];
+                const width = raw.wide;
+
                 // A block can clip either half of a wide glyph independently on
                 // each row. Highlight the same complete glyph the formatter copies.
-                if (status == c.GHOSTTY_SUCCESS and (x +| 1 == range.start_x or x == range.end_x +| 1)) {
-                    selected = if (x < range.start_x) width == c.GHOSTTY_CELL_WIDE_WIDE else width == c.GHOSTTY_CELL_WIDE_SPACER_TAIL;
+                if (selection != null and (x +| 1 == range[0] or x == range[1] +| 1)) {
+                    selected = if (x < range[0]) width == .wide else width == .spacer_tail;
                 }
-                const hidden = !selected and style.flags & c.GHOSTTY_STYLE_FLAG_INVISIBLE != 0;
+                const hidden = !selected and style.flags.invisible;
                 var forced: u16 = 0;
                 var spacer = false;
                 const text = if (hidden) &.{} else try self.cluster(arena, &forced, &spacer);
@@ -394,26 +372,23 @@ pub const Grid = struct {
                     bg = self.selection_bg;
                     fg = self.selection_fg;
                 }
-                if (style.flags & c.GHOSTTY_STYLE_FLAG_FAINT != 0) fg = self.intensity.faint(fg, &palette);
-                const bold = style.flags & c.GHOSTTY_STYLE_FLAG_BOLD != 0;
+                if (style.flags.faint) fg = self.intensity.faint(fg, &palette);
+                const bold = style.flags.bold;
                 if (bold) fg = self.intensity.bright(fg, &palette);
-                var linked = false;
-                if (has_links) {
-                    try check(c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_HAS_HYPERLINK, &linked));
-                }
-                const kind = (style.flags & c.GHOSTTY_STYLE_UNDERLINE_MASK) >> c.GHOSTTY_STYLE_UNDERLINE_SHIFT;
-                const underline: Underline = if (hidden or kind > c.GHOSTTY_SGR_UNDERLINE_DASHED) .none else @fromBackingInt(@intCast(kind));
-                const overline = !hidden and style.flags & c.GHOSTTY_STYLE_FLAG_OVERLINE != 0;
-                const strike = !hidden and style.flags & c.GHOSTTY_STYLE_FLAG_STRIKETHROUGH != 0;
-                const explicit_bg = selected or inverted or bg_status == c.GHOSTTY_SUCCESS;
+                const linked = raw.hyperlink;
+                const underline: Underline = if (hidden) .none else @fromBackingInt(@intCast(@backingInt(style.flags.underline)));
+
+                const overline = !hidden and style.flags.overline;
+                const strike = !hidden and style.flags.strikethrough;
+                const explicit_bg = selected or inverted or background != null;
                 if (text.len == 0 and !linked and underline == .none and !overline and !strike and !explicit_bg) continue;
-                const blink = !hidden and style.flags & c.GHOSTTY_STYLE_FLAG_BLINK != 0 and
+                const blink = !hidden and style.flags.blink and
                     (overline or strike or underline != .none or (text.len != 0 and !(text.len == 1 and text[0] == ' ')));
                 self.has_blink = self.has_blink or blink;
                 try glyphs.append(arena, .{
                     .explicit_bg = explicit_bg,
                     .forced = forced != 0,
-                    .columns = if (width == c.GHOSTTY_CELL_WIDE_WIDE) 2 else 1,
+                    .columns = if (width == .wide) 2 else 1,
                     .blink = blink,
                     .x = x,
                     .y = y,
@@ -422,19 +397,16 @@ pub const Grid = struct {
                     .bg = bg,
                     .underline = underline,
                     .overline = overline,
-                    .underline_color = if (underline == .none) null else switch (style.underline_color.tag) {
-                        c.GHOSTTY_STYLE_COLOR_RGB => style.underline_color.value.rgb,
-                        c.GHOSTTY_STYLE_COLOR_PALETTE => palette[style.underline_color.value.palette],
-                        else => null,
-                    },
+                    .underline_color = if (underline == .none) null else style.underlineColor(&palette),
+
                     .linked = linked and !hidden,
                     .strike = strike,
                     .bold = bold,
-                    .italic = style.flags & c.GHOSTTY_STYLE_FLAG_ITALIC != 0,
+                    .italic = style.flags.italic,
                 });
             }
         }
-        try check(c.ghostty_render_state_clean(self.state));
+        self.state.clean();
         return glyphs.items;
     }
 };

@@ -6095,8 +6095,7 @@ const Links = struct {
         } else {
             if (cfg.url_regex) |pattern| try self.matches(terminal, cells, pattern, true);
             var previous: ?Item = null;
-            var ids = Terminal.LinkIds{};
-            defer ids.deinit();
+
             var seen_links: std.StringHashMapUnmanaged(void) = .empty;
             defer seen_links.deinit(allocator);
             var line: ?Terminal.LinkLine = null;
@@ -6132,7 +6131,7 @@ const Links = struct {
                     continue;
                 }
                 const item = Item{ .x = cell.x, .y = cell.y, .uri = uri };
-                if (try ids.read(terminal, .{ .x = cell.x, .y = cell.y })) |id| {
+                if (try terminal.linkIdAt(.{ .x = cell.x, .y = cell.y })) |id| {
                     previous = null;
                     // URIs contain no NUL. An id may be reused for a new
                     // destination, which must keep its own selectable label.

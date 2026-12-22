@@ -27,6 +27,7 @@ extern "kernel32" fn CreateJobObjectW(?H, ?[*:0]const u16) ?H;
 extern "kernel32" fn SetInformationJobObject(H, u32, *const JobLimits, u32) i32;
 extern "kernel32" fn WaitForMultipleObjects(u32, [*]const H, i32, u32) u32;
 extern "kernel32" fn GetLastError() u32;
+extern "kernel32" fn GetConsoleMode(H, *u32) i32;
 
 // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on Windows x64.
 const JobLimits = extern struct {
@@ -52,6 +53,45 @@ fn geometry(cols: u16, rows: u16) !Coord {
 // Redirected sessions always track the process owning the external streams.
 pub const PipeConnection = struct { caller: H, streams: PipeStreams };
 pub const PipeStreams = struct { stdin: H, stdout: H, stderr: ?H = null };
+
+// A console handle belongs to the caller's console, not the new ConPTY.
+// Keep it in the client and give the child a real pipe, just like a shell
+// capture. Already redirected files and pipes must stay byte-transparent.
+pub const ConsoleOutput = struct {
+    writer: H,
+    thread: std.Thread,
+
+    pub fn connect(self: *?ConsoleOutput, target: H) !H {
+        var mode: u32 = 0;
+        if (GetConsoleMode(target, &mode) == 0) return target;
+        var reader: H = undefined;
+        var writer: H = undefined;
+        if (CreatePipe(&reader, &writer, null, 0) == 0) return error.PipeFailed;
+        errdefer _ = CloseHandle(reader);
+        errdefer _ = CloseHandle(writer);
+        self.* = .{ .writer = writer, .thread = try std.Thread.spawn(.{}, pump, .{ reader, target }) };
+        return writer;
+    }
+
+    fn pump(reader: H, target: H) void {
+        defer _ = CloseHandle(reader);
+        var buf: [8192]u8 = undefined;
+        var n: u32 = 0;
+        while (ReadFile(reader, &buf, buf.len, &n, null) != 0 and n != 0)
+            Session.writeAll(target, buf[0..n]) catch return;
+    }
+
+    pub fn finish(self: ConsoleOutput) void {
+        _ = CloseHandle(self.writer);
+        // Drain the last result before the calling shell prints its prompt.
+        // A disconnected server or paused outer console must not hold us forever.
+        const handle = self.thread.getHandle();
+        if (WaitForSingleObject(handle, 3000) == 258) {
+            while (WaitForSingleObject(handle, 10) == 258) _ = CancelSynchronousIo(handle);
+        }
+        self.thread.join();
+    }
+};
 
 const Environment = std.process.Environ;
 const unicode_environment = 0x400;

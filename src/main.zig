@@ -1,3 +1,6 @@
+// VT extensions handled by Termole can trigger upstream parser warnings.
+// Keep diagnostics out of the child standard streams.
+pub const std_options: std.Options = .{ .log_level = .err };
 const std = @import("std");
 const win = std.os.windows;
 const H = win.HANDLE;
@@ -226,7 +229,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     }
     if (std.mem.eql(u8, mode, "--licenses")) {
         if (peer != null or args.next() != null) return error.Usage;
-        inline for (.{ "project-license", "notices", "vt-license", "js-license", "toml-license", "console-license" }) |name| {
+        inline for (.{ "project-license", "notices", "vt-license", "uucode-LICENSE.md", "LICENSE_Bjoern_Hoehrmann", "LICENSE_unicode", "wuffs-LICENSE-MIT", "js-license", "toml-license", "console-license" }) |name| {
             try std.Io.File.stdout().writeStreamingAll(io, "\n--- " ++ name ++ " ---\n" ++ @embedFile(name) ++ "\n");
         }
         return 0;
@@ -261,7 +264,12 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     const command = if (first != null) try std.unicode.wtf16LeToWtf8Alloc(a, tail) else null;
     if (pid_target == null) try source.discover(a);
     if (peer == null and pid_target == null) try window.register();
-    const connection = if (piped) try connectStreams(peer, redirect) else null;
+    const ConsoleOutput = @import("session").ConsoleOutput;
+    var output: ?ConsoleOutput = null;
+    var diagnostic: ?ConsoleOutput = null;
+    defer if (output) |relay| relay.finish();
+    defer if (diagnostic) |relay| relay.finish();
+    var connection = if (piped) try connectStreams(peer, redirect) else null;
     defer if (connection) |p| {
         _ = CloseHandle(p.caller);
         // Only the server owns duplicated stream handles. Local stdio is borrowed.
@@ -271,6 +279,12 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
             if (p.streams.stderr) |h| _ = CloseHandle(h);
         }
     };
+    if (peer == null) {
+        if (connection) |*p| {
+            p.streams.stdout = try ConsoleOutput.connect(&output, p.streams.stdout);
+            if (p.streams.stderr) |h| p.streams.stderr = try ConsoleOutput.connect(&diagnostic, h);
+        }
+    }
     if (pid_target) |pid| return server.request(io, pid, line, connection, client_environment);
     return window.run(source, command, connection, peer);
 }

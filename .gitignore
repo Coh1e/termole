@@ -4,7 +4,4 @@
 /zig-pkg/
 /build/
 /out/
-/CMakeUserPresets.json
-/_CPack_Packages/
 /Termole-*.zip
-/build-linux*/

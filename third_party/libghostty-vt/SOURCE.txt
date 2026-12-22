@@ -1,9 +1,13 @@
 libghostty-vt 1.0.1
 
-Source: https://release.files.ghostty.org/libghostty-vt/1.0.1/
-Artifact: ghostty-vt-1.0.1-x86_64-windows-gnu.zip
-SHA-256: 8e2eb9e1822e85d786b456c8beb86f49d09c318c91f0c2913f91e7ffa12cda29
-Built for: x86_64-windows-gnu (static library)
-License: MIT (see LICENSE)
+Source: https://github.com/ghostty-org/ghostty/tree/vt-1.0.1
+Commit: 108cacb17ed8990840cd14abfce43d8ed8503ca1
+Zig package hash: ghostty-1.4.1-dev-5UdBC4lkpgUYGLDYGJQcJoa9zOGZNB3qVMgMoS9CUH5O
+Module: ghostty-vt (native Zig, SIMD disabled)
+License: MIT (LICENSE)
 
-The static library is linked with GHOSTTY_STATIC and ntdll.
+Dependencies pinned by Ghostty:
+https://github.com/jacobsandlund/uucode/tree/1fb73433bba5d93366c57f23ff2e9d7939746500
+MIT (uucode-LICENSE.md), LICENSE_Bjoern_Hoehrmann and LICENSE_unicode
+https://github.com/google/wuffs/tree/7411f488fe2e2c205c3d3b3d28638b7356522930
+MIT (wuffs-LICENSE-MIT)

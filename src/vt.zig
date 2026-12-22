@@ -446,46 +446,38 @@ test "mouse tracking switches between selection, SGR drag, wheel and motion" {
 }
 
 pub const Keyboard = struct {
-    encoder: c.GhosttyKeyEncoder,
-    event: c.GhosttyKeyEvent,
+    event: c.input.KeyEvent = .{},
 
     pub const Mods = struct { shift: bool = false, ctrl: bool = false, alt: bool = false, super: bool = false, keypad: bool = false, num_lock: bool = false, caps_lock: bool = false };
     pub const Action = enum { press, repeat, release };
 
     pub fn init() !Keyboard {
-        var encoder: c.GhosttyKeyEncoder = null;
-        if (c.ghostty_key_encoder_new(null, &encoder) != c.GHOSTTY_SUCCESS) return error.KeyboardInit;
-        errdefer c.ghostty_key_encoder_free(encoder);
-        var event: c.GhosttyKeyEvent = null;
-        if (c.ghostty_key_event_new(null, &event) != c.GHOSTTY_SUCCESS) return error.KeyboardInit;
-        return .{ .encoder = encoder, .event = event };
+        return .{};
     }
 
     pub fn deinit(self: *Keyboard) void {
-        c.ghostty_key_event_free(self.event);
-        c.ghostty_key_encoder_free(self.encoder);
         self.* = undefined;
     }
 
     // Only non-text virtual keys are consumed here. Windows translates printable
     // keys according to the current keyboard layout and IME.
-    fn key(vk: u32) ?c.GhosttyKey {
+    fn key(vk: u32) ?c.input.Key {
         return switch (vk) {
-            0x08 => c.GHOSTTY_KEY_BACKSPACE,
-            0x09 => c.GHOSTTY_KEY_TAB,
-            0x0d => c.GHOSTTY_KEY_ENTER,
-            0x1b => c.GHOSTTY_KEY_ESCAPE,
-            0x21 => c.GHOSTTY_KEY_PAGE_UP,
-            0x22 => c.GHOSTTY_KEY_PAGE_DOWN,
-            0x23 => c.GHOSTTY_KEY_END,
-            0x24 => c.GHOSTTY_KEY_HOME,
-            0x25 => c.GHOSTTY_KEY_ARROW_LEFT,
-            0x26 => c.GHOSTTY_KEY_ARROW_UP,
-            0x27 => c.GHOSTTY_KEY_ARROW_RIGHT,
-            0x28 => c.GHOSTTY_KEY_ARROW_DOWN,
-            0x2d => c.GHOSTTY_KEY_INSERT,
-            0x2e => c.GHOSTTY_KEY_DELETE,
-            0x70...0x87 => @as(u32, c.GHOSTTY_KEY_F1) + (vk - 0x70),
+            0x08 => c.input.Key.backspace,
+            0x09 => c.input.Key.tab,
+            0x0d => c.input.Key.enter,
+            0x1b => c.input.Key.escape,
+            0x21 => c.input.Key.page_up,
+            0x22 => c.input.Key.page_down,
+            0x23 => c.input.Key.end,
+            0x24 => c.input.Key.home,
+            0x25 => c.input.Key.arrow_left,
+            0x26 => c.input.Key.arrow_up,
+            0x27 => c.input.Key.arrow_right,
+            0x28 => c.input.Key.arrow_down,
+            0x2d => c.input.Key.insert,
+            0x2e => c.input.Key.delete,
+            0x70...0x87 => @fromBackingInt(@intCast(@as(u32, @backingInt(c.input.Key.f1)) + (vk - 0x70))),
             else => null,
         };
     }
@@ -493,10 +485,8 @@ pub const Keyboard = struct {
     // null means normal-screen history scrolling. In the alternate screen
     // mode 1007 controls whether a wheel tick produces cursor keys.
     pub fn alternateScroll(self: Keyboard, terminal: Terminal, a: std.mem.Allocator, lines: i32) !?[]u8 {
-        var screen: c.GhosttyTerminalScreen = undefined;
-        if (c.ghostty_terminal_get(terminal.handle, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) != c.GHOSTTY_SUCCESS)
-            return error.ModeUnavailable;
-        if (screen != c.GHOSTTY_TERMINAL_SCREEN_ALTERNATE) return null;
+        if (terminal.handle.screens.active_key != .alternate) return null;
+
         if (lines == 0 or !try terminal.privateMode(1007)) return &.{};
         const vk: u32 = if (lines < 0) 0x26 else 0x28;
         var press_buf: [128]u8 = undefined;
@@ -519,18 +509,18 @@ pub const Keyboard = struct {
         };
     }
 
-    pub fn modifierKey(vk: u32) ?c.GhosttyKey {
+    pub fn modifierKey(vk: u32) ?c.input.Key {
         return switch (vk) {
-            0xa0 => c.GHOSTTY_KEY_SHIFT_LEFT,
-            0xa1 => c.GHOSTTY_KEY_SHIFT_RIGHT,
-            0xa2 => c.GHOSTTY_KEY_CONTROL_LEFT,
-            0xa3 => c.GHOSTTY_KEY_CONTROL_RIGHT,
-            0xa4 => c.GHOSTTY_KEY_ALT_LEFT,
-            0xa5 => c.GHOSTTY_KEY_ALT_RIGHT,
-            0x5b => c.GHOSTTY_KEY_META_LEFT,
-            0x5c => c.GHOSTTY_KEY_META_RIGHT,
-            0x14 => c.GHOSTTY_KEY_CAPS_LOCK,
-            0x90 => c.GHOSTTY_KEY_NUM_LOCK,
+            0xa0 => c.input.Key.shift_left,
+            0xa1 => c.input.Key.shift_right,
+            0xa2 => c.input.Key.control_left,
+            0xa3 => c.input.Key.control_right,
+            0xa4 => c.input.Key.alt_left,
+            0xa5 => c.input.Key.alt_right,
+            0x5b => c.input.Key.meta_left,
+            0x5c => c.input.Key.meta_right,
+            0x14 => c.input.Key.caps_lock,
+            0x90 => c.input.Key.num_lock,
             else => null,
         };
     }
@@ -571,7 +561,7 @@ pub const Keyboard = struct {
             return std.fmt.bufPrint(buf, "\x1b[{d};{d}{c}", .{ number, modifier, suffix }) catch return error.KeyEncodingFailed;
         }
         if (modifierKey(vk)) |code| {
-            if (kittyFlags(terminal) & c.GHOSTTY_KITTY_KEY_REPORT_ALL == 0) return null;
+            if (kittyFlags(terminal) & 8 == 0) return null;
             return try self.encodeEvent(terminal, code, mods, action, buf);
         }
         // Leave system keys to DefWindowProc outside the Kitty protocol.
@@ -593,8 +583,8 @@ pub const Keyboard = struct {
         if (system_key) |code| {
             const flags = kittyFlags(terminal);
             if (flags == 0) return null;
-            const events = flags & c.GHOSTTY_KITTY_KEY_REPORT_EVENTS != 0;
-            if (action != .release and flags & (c.GHOSTTY_KITTY_KEY_DISAMBIGUATE | c.GHOSTTY_KITTY_KEY_REPORT_ALL) == 0) return null;
+            const events = flags & 2 != 0;
+            if (action != .release and flags & (1 | 8) == 0) return null;
             if (!events and action == .release) return "";
             const suffix: []const u8 = if (!events) "" else switch (action) {
                 .press => "",
@@ -611,10 +601,10 @@ pub const Keyboard = struct {
         const numeric = vk >= 0x60 and vk <= 0x6f;
         var kitty: u8 = 0;
         if (numeric or mods.keypad) {
-            if (c.ghostty_terminal_get(terminal.handle, c.GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &kitty) != c.GHOSTTY_SUCCESS) return error.ModeUnavailable;
+            kitty = kittyFlags(terminal);
             // TranslateMessage owns printable keypad keys, including the
             // locale-specific decimal separator. Lock bits are not modifiers.
-            if (numeric and kitty != 0 and kitty & c.GHOSTTY_KITTY_KEY_REPORT_ALL == 0 and param == 1 and action != .release)
+            if (numeric and kitty != 0 and kitty & 8 == 0 and param == 1 and action != .release)
                 return null;
             const modifier = modifierParameter(mods);
             if (kitty == 0 and vk == 0x0c) {
@@ -649,26 +639,26 @@ pub const Keyboard = struct {
             const symbol = if (vk == 8 and !mods.ctrl) 127 else vk;
             return std.fmt.bufPrint(buf, "\x1b[27;{d};{d}~", .{ param, symbol }) catch return error.KeyEncodingFailed;
         }
-        const code: c.GhosttyKey = if (kitty != 0) switch (vk) {
-            0x60...0x69 => @as(u32, c.GHOSTTY_KEY_NUMPAD_0) + (vk - 0x60),
-            0x6a => c.GHOSTTY_KEY_NUMPAD_MULTIPLY,
-            0x6b => c.GHOSTTY_KEY_NUMPAD_ADD,
-            0x6c => c.GHOSTTY_KEY_NUMPAD_SEPARATOR,
-            0x6d => c.GHOSTTY_KEY_NUMPAD_SUBTRACT,
-            0x6e => c.GHOSTTY_KEY_NUMPAD_DECIMAL,
-            0x6f => c.GHOSTTY_KEY_NUMPAD_DIVIDE,
-            0x0d => c.GHOSTTY_KEY_NUMPAD_ENTER,
-            0x0c => c.GHOSTTY_KEY_NUMPAD_BEGIN,
-            0x21 => c.GHOSTTY_KEY_NUMPAD_PAGE_UP,
-            0x22 => c.GHOSTTY_KEY_NUMPAD_PAGE_DOWN,
-            0x23 => c.GHOSTTY_KEY_NUMPAD_END,
-            0x24 => c.GHOSTTY_KEY_NUMPAD_HOME,
-            0x25 => c.GHOSTTY_KEY_NUMPAD_LEFT,
-            0x26 => c.GHOSTTY_KEY_NUMPAD_UP,
-            0x27 => c.GHOSTTY_KEY_NUMPAD_RIGHT,
-            0x28 => c.GHOSTTY_KEY_NUMPAD_DOWN,
-            0x2d => c.GHOSTTY_KEY_NUMPAD_INSERT,
-            0x2e => c.GHOSTTY_KEY_NUMPAD_DELETE,
+        const code: c.input.Key = if (kitty != 0) switch (vk) {
+            0x60...0x69 => @fromBackingInt(@intCast(@as(u32, @backingInt(c.input.Key.numpad_0)) + (vk - 0x60))),
+            0x6a => c.input.Key.numpad_multiply,
+            0x6b => c.input.Key.numpad_add,
+            0x6c => c.input.Key.numpad_separator,
+            0x6d => c.input.Key.numpad_subtract,
+            0x6e => c.input.Key.numpad_decimal,
+            0x6f => c.input.Key.numpad_divide,
+            0x0d => c.input.Key.numpad_enter,
+            0x0c => c.input.Key.numpad_begin,
+            0x21 => c.input.Key.numpad_page_up,
+            0x22 => c.input.Key.numpad_page_down,
+            0x23 => c.input.Key.numpad_end,
+            0x24 => c.input.Key.numpad_home,
+            0x25 => c.input.Key.numpad_left,
+            0x26 => c.input.Key.numpad_up,
+            0x27 => c.input.Key.numpad_right,
+            0x28 => c.input.Key.numpad_down,
+            0x2d => c.input.Key.numpad_insert,
+            0x2e => c.input.Key.numpad_delete,
             else => return null,
         } else key(vk) orelse return null;
         return try self.encodeEvent(terminal, code, mods, action, buf);
@@ -676,42 +666,39 @@ pub const Keyboard = struct {
 
     pub fn keypadAssociatedText(terminal: Terminal, vk: u32, mods: Mods, action: Action) bool {
         if (vk < 0x60 or vk > 0x6f or action == .release or modifierParameter(mods) != 1) return false;
-        const required = c.GHOSTTY_KITTY_KEY_REPORT_ALL | c.GHOSTTY_KITTY_KEY_REPORT_ASSOCIATED;
+        const required = 8 | 16;
         return kittyFlags(terminal) & required == required;
     }
 
     pub fn encodeKeypadText(self: Keyboard, terminal: Terminal, vk: u32, mods: Mods, action: Action, text: []const u8, buf: []u8) !?[]const u8 {
-        if (c.ghostty_key_event_set_utf8(self.event, .{ .ptr = text.ptr, .len = text.len }) != c.GHOSTTY_SUCCESS)
-            return error.KeyEncodingFailed;
-        defer _ = c.ghostty_key_event_set_utf8(self.event, .{ .ptr = null, .len = 0 });
-        return self.encode(terminal, vk, mods, action, buf);
+        var copy = self;
+        copy.event.utf8 = text;
+        return copy.encode(terminal, vk, mods, action, buf);
     }
 
-    pub fn printable(vk: u32) ?c.GhosttyKey {
+    pub fn printable(vk: u32) ?c.input.Key {
         return switch (vk) {
-            'A'...'Z' => @as(u32, c.GHOSTTY_KEY_A) + (vk - 'A'),
-            '0'...'9' => @as(u32, c.GHOSTTY_KEY_DIGIT_0) + (vk - '0'),
-            ' ' => c.GHOSTTY_KEY_SPACE,
-            0xba => c.GHOSTTY_KEY_SEMICOLON,
-            0xbb => c.GHOSTTY_KEY_EQUAL,
-            0xbc => c.GHOSTTY_KEY_COMMA,
-            0xbd => c.GHOSTTY_KEY_MINUS,
-            0xbe => c.GHOSTTY_KEY_PERIOD,
-            0xbf => c.GHOSTTY_KEY_SLASH,
-            0xc0 => c.GHOSTTY_KEY_BACKQUOTE,
-            0xdb => c.GHOSTTY_KEY_BRACKET_LEFT,
-            0xdc => c.GHOSTTY_KEY_BACKSLASH,
-            0xdd => c.GHOSTTY_KEY_BRACKET_RIGHT,
-            0xde => c.GHOSTTY_KEY_QUOTE,
-            0xe2 => c.GHOSTTY_KEY_INTL_BACKSLASH,
+            'A'...'Z' => @fromBackingInt(@intCast(@as(u32, @backingInt(c.input.Key.key_a)) + (vk - 'A'))),
+            '0'...'9' => @fromBackingInt(@intCast(@as(u32, @backingInt(c.input.Key.digit_0)) + (vk - '0'))),
+            ' ' => c.input.Key.space,
+            0xba => c.input.Key.semicolon,
+            0xbb => c.input.Key.equal,
+            0xbc => c.input.Key.comma,
+            0xbd => c.input.Key.minus,
+            0xbe => c.input.Key.period,
+            0xbf => c.input.Key.slash,
+            0xc0 => c.input.Key.backquote,
+            0xdb => c.input.Key.bracket_left,
+            0xdc => c.input.Key.backslash,
+            0xdd => c.input.Key.bracket_right,
+            0xde => c.input.Key.quote,
+            0xe2 => c.input.Key.intl_backslash,
             else => null,
         };
     }
 
     fn kittyFlags(terminal: Terminal) u8 {
-        var flags: u8 = 0;
-        if (c.ghostty_terminal_get(terminal.handle, c.GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &flags) != c.GHOSTTY_SUCCESS) return 0;
-        return flags;
+        return terminal.handle.screens.active.kitty_keyboard.current().int();
     }
 
     pub fn kittyEnabled(terminal: Terminal) bool {
@@ -722,7 +709,7 @@ pub const Keyboard = struct {
         return kittyEnabled(terminal) or (terminal.output.observer.modify_other_keys and (mods.ctrl or mods.alt or mods.shift or mods.super));
     }
 
-    pub fn encodeText(self: Keyboard, terminal: Terminal, code: c.GhosttyKey, mods: Mods, action: Action, base: u21, text: []const u8, buf: []u8) ![]const u8 {
+    pub fn encodeText(self: Keyboard, terminal: Terminal, code: c.input.Key, mods: Mods, action: Action, base: u21, text: []const u8, buf: []u8) ![]const u8 {
         if (terminal.output.observer.modify_other_keys and !kittyEnabled(terminal)) {
             if (action == .release) return "";
             if (text.len == 0 or text.len > 4) return error.KeyEncodingFailed;
@@ -742,42 +729,28 @@ pub const Keyboard = struct {
             return buf[0..text.len];
         }
         // The event borrows the layout translation until explicitly cleared.
-        defer {
-            _ = c.ghostty_key_event_set_utf8(self.event, .{ .ptr = null, .len = 0 });
-            _ = c.ghostty_key_event_set_unshifted_codepoint(self.event, 0);
-            _ = c.ghostty_key_event_set_consumed_mods(self.event, 0);
-        }
-        if (c.ghostty_key_event_set_utf8(self.event, .{ .ptr = text.ptr, .len = text.len }) != c.GHOSTTY_SUCCESS or
-            c.ghostty_key_event_set_unshifted_codepoint(self.event, base) != c.GHOSTTY_SUCCESS or
-            c.ghostty_key_event_set_consumed_mods(self.event, if (mods.shift) c.GHOSTTY_MODS_SHIFT else 0) != c.GHOSTTY_SUCCESS)
-            return error.KeyEncodingFailed;
-        return self.encodeEvent(terminal, code, mods, action, buf);
+        var copy = self;
+        copy.event.utf8 = text;
+        copy.event.unshifted_codepoint = base;
+        copy.event.consumed_mods = .{ .shift = mods.shift };
+        return copy.encodeEvent(terminal, code, mods, action, buf);
     }
 
-    fn encodeEvent(self: Keyboard, terminal: Terminal, code: c.GhosttyKey, mods: Mods, action: Action, buf: []u8) ![]const u8 {
-        var flags: c.GhosttyMods = 0;
-        if (mods.shift) flags |= c.GHOSTTY_MODS_SHIFT;
-        if (mods.ctrl) flags |= c.GHOSTTY_MODS_CTRL;
-        if (mods.alt) flags |= c.GHOSTTY_MODS_ALT;
-        if ((mods.super or mods.caps_lock or mods.num_lock) and kittyEnabled(terminal)) {
-            if (mods.super) flags |= c.GHOSTTY_MODS_SUPER;
-            if (mods.caps_lock) flags |= c.GHOSTTY_MODS_CAPS_LOCK;
-            if (mods.num_lock) flags |= c.GHOSTTY_MODS_NUM_LOCK;
-        }
-        const kind: c.GhosttyKeyAction = switch (action) {
-            .press => c.GHOSTTY_KEY_ACTION_PRESS,
-            .repeat => c.GHOSTTY_KEY_ACTION_REPEAT,
-            .release => c.GHOSTTY_KEY_ACTION_RELEASE,
+    fn encodeEvent(self: Keyboard, terminal: Terminal, code: c.input.Key, mods: Mods, action: Action, buf: []u8) ![]const u8 {
+        var ev = self.event;
+        ev.action = switch (action) {
+            .press => .press,
+            .repeat => .repeat,
+            .release => .release,
         };
-        var len: usize = 0;
-        if (c.ghostty_key_encoder_set_from_terminal(self.encoder, terminal.handle) != c.GHOSTTY_SUCCESS or
-            c.ghostty_key_encoder_set(self.encoder, c.GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2, &terminal.output.observer.modify_other_keys) != c.GHOSTTY_SUCCESS or
-            c.ghostty_key_event_set_action(self.event, kind) != c.GHOSTTY_SUCCESS or
-            c.ghostty_key_event_set_key(self.event, code) != c.GHOSTTY_SUCCESS or
-            c.ghostty_key_event_set_mods(self.event, flags) != c.GHOSTTY_SUCCESS or
-            c.ghostty_key_encoder_encode(self.encoder, self.event, buf.ptr, buf.len, &len) != c.GHOSTTY_SUCCESS)
-            return error.KeyEncodingFailed;
-        return buf[0..len];
+        ev.key = code;
+        const kitty = kittyEnabled(terminal);
+        ev.mods = .{ .shift = mods.shift, .ctrl = mods.ctrl, .alt = mods.alt, .super = mods.super and kitty, .caps_lock = mods.caps_lock and kitty, .num_lock = mods.num_lock and kitty };
+        var opts = c.input.KeyEncodeOptions.fromTerminal(terminal.handle);
+        opts.modify_other_keys_state_2 = terminal.output.observer.modify_other_keys;
+        var w = std.Io.Writer.fixed(buf);
+        c.input.encodeKey(&w, ev, opts) catch return error.KeyEncodingFailed;
+        return w.buffered();
     }
 };
 
@@ -995,36 +968,42 @@ pub const Terminal = struct {
         _ = Sixel;
     }
     output: *Output,
-    handle: c.GhosttyTerminal,
+    handle: *c.Terminal,
+    const Engine = struct { core: c.Terminal, stream: c.TerminalStream, out: *Output };
+    const Handler = @FieldType(c.TerminalStream, "handler");
 
     pub fn init(cols: u16, rows: u16) !Terminal {
         if (cols == 0 or rows == 0) return error.InvalidGeometry;
-        var handle: c.GhosttyTerminal = null;
-        if (c.ghostty_terminal_new(null, &handle, cols, rows) != c.GHOSTTY_SUCCESS)
-            return error.TerminalInitFailed;
-        errdefer c.ghostty_terminal_free(handle);
+
         const output = try Output.alloc.create(Output);
         errdefer Output.alloc.destroy(output);
-        output.* = .{ .geometry = .{ .rows = rows, .columns = cols } };
-        const clusters = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_GRAPHEME_CLUSTER, .value = true };
-        const reverse_wrap = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_REVERSE_WRAP, .value = true };
-        // ConPTY addresses rows from the old screen top when the grid grows.
-        const pull_scrollback = false;
-        if (c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_USERDATA, output) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK, &pull_scrollback) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &clusters) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &reverse_wrap) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, @ptrCast(&Output.titleChanged)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_RENDER_HOLD, @ptrCast(&Output.renderHold)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_BELL, @ptrCast(&Output.bell)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_SIZE, @ptrCast(&Output.size)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_WRITE_PTY, @ptrCast(&Output.reply)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_XTVERSION, @ptrCast(&Output.version)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, @ptrCast(&Output.clipWrite)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, @ptrCast(&Output.clipRead)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_RESET, @ptrCast(&Output.reset)) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(handle, c.GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, @ptrCast(&Output.event)) != c.GHOSTTY_SUCCESS)
-            return error.TerminalInitFailed;
+        const engine = try Output.alloc.create(Engine);
+        errdefer Output.alloc.destroy(engine);
+        output.* = .{ .engine = engine, .geometry = .{ .rows = rows, .columns = cols, .cell_width = 0, .cell_height = 0 } };
+        engine.out = output;
+        const handle = &engine.core;
+        handle.* = try c.Terminal.init(c.TinyIo.init.io(), Output.alloc, .{ .cols = cols, .rows = rows });
+        handle.flags.shell_redraws_prompt = .false;
+        handle.flags.resize_pull_scrollback = false;
+        handle.modes.setDefault(.grapheme_cluster, true);
+        handle.modes.setDefault(.reverse_wrap, true);
+        engine.stream = handle.vtStream();
+        const handler = &engine.stream.handler;
+        handler.apc_handler.enable(.glyph, false);
+        handler.effects = .readonly;
+        const effects = &handler.effects;
+        effects.title_changed = Output.titleChanged;
+        effects.render_hold = Output.renderHold;
+        effects.bell = Output.bell;
+        effects.size = Output.size;
+        effects.write_pty = Output.reply;
+        effects.device_attributes = Output.deviceAttributes;
+        effects.xtversion = Output.version;
+        effects.clipboard_write = Output.clipWrite;
+        effects.clipboard_read = Output.clipRead;
+        effects.reset = Output.reset;
+        effects.semantic_prompt = Output.event;
+
         return .{ .handle = handle, .output = output };
     }
 
@@ -1033,30 +1012,29 @@ pub const Terminal = struct {
         self.output.revision +%= 1;
         const limit: usize = lines;
         const bytes: usize = if (lines == 0) 0 else std.math.maxInt(usize);
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &limit) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes) != c.GHOSTTY_SUCCESS)
-            return error.TerminalInitFailed;
+        self.handle.setScrollbackMaxLines(limit);
+        self.handle.setScrollbackMaxBytes(bytes);
     }
 
     pub fn deinit(self: *Terminal) void {
         self.output.clear();
+        self.output.engine.stream.deinit();
+        self.handle.deinit(Output.alloc);
+        Output.alloc.destroy(self.output.engine);
         Output.alloc.destroy(self.output);
-        c.ghostty_terminal_free(self.handle);
+
         self.* = undefined;
     }
 
     pub fn setCursorDefaults(self: Terminal, style: grid.CursorStyle, blink: bool) !void {
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &style) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blink) != c.GHOSTTY_SUCCESS)
-            return error.CursorUpdateFailed;
+        self.handle.setDefaultCursorStyle(@fromBackingInt(@intCast(@backingInt(style))));
+        self.handle.setDefaultCursorBlink(blink);
+
         self.output.hollow_block = style == .hollow;
     }
 
     pub fn defaultPalette(self: Terminal) ![256]grid.Rgb {
-        var palette: [256]grid.Rgb = undefined;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE_DEFAULT, &palette) != c.GHOSTTY_SUCCESS)
-            return error.PaletteUnavailable;
-        return palette;
+        return self.handle.colors.palette.original.*;
     }
 
     pub fn setSelectionDefaults(self: Terminal, fg: grid.Rgb, bg: grid.Rgb) void {
@@ -1077,17 +1055,16 @@ pub const Terminal = struct {
 
     pub fn setTerminfoName(self: Terminal, name: []const u8) !void {
         if (name.len > 128) return error.InvalidTerminfoName;
-        const value = c.GhosttyString{ .ptr = name.ptr, .len = name.len };
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_TERMINFO_NAME, &value) != c.GHOSTTY_SUCCESS)
-            return error.InvalidTerminfoName;
+
         const caps = &self.output.capabilities;
         caps.name_len = name.len;
         @memcpy(caps.name[0..name.len], name);
+        self.output.engine.stream.handler.terminfo_name = if (name.len > 0) caps.name[0..name.len] else null;
     }
 
     pub fn setCursorColor(self: Terminal, color: ?grid.Rgb) !void {
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, if (color) |*rgb| rgb else null) != c.GHOSTTY_SUCCESS)
-            return error.ColorUpdateFailed;
+        self.handle.colors.cursor.default = color;
+        self.handle.flags.dirty.palette = true;
     }
 
     pub fn setColors(self: Terminal, palette: *const [256]grid.Rgb, fg: ?grid.Rgb, bg: ?grid.Rgb) !void {
@@ -1095,10 +1072,10 @@ pub const Terminal = struct {
         // state. Restore the fresh grid's colors explicitly on theme changes.
         const foreground = fg orelse grid.Rgb{ .r = 255, .g = 255, .b = 255 };
         const background = bg orelse grid.Rgb{};
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, palette) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &foreground) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &background) != c.GHOSTTY_SUCCESS)
-            return error.ColorUpdateFailed;
+        try self.handle.colors.palette.changeDefault(self.handle.gpa(), palette.*);
+        self.handle.colors.foreground.default = foreground;
+        self.handle.colors.background.default = background;
+        self.handle.flags.dirty.palette = true;
     }
 
     // Observe bell and bitmap side effects. Ghostty owns VT parsing, including
@@ -1339,14 +1316,14 @@ pub const Terminal = struct {
 
     fn bitmaps(self: Terminal, arena: std.mem.Allocator, line_height: u16) ![]const Bitmap {
         if (self.output.images.items.len == 0) return &.{};
-        var bar: c.GhosttyTerminalScrollbar = undefined;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar) != c.GHOSTTY_SUCCESS) return &.{};
+        const bar = self.pages().scrollbar();
+
         var result: std.ArrayList(Bitmap) = .empty;
         const screen = try self.activeScreen();
         for (self.output.images.items) |item| {
             if (item.screen != screen) continue;
-            var pos: c.GhosttyPointCoordinate = undefined;
-            if (c.ghostty_tracked_grid_ref_point(item.anchor, c.GHOSTTY_POINT_TAG_SCREEN, &pos) != c.GHOSTTY_SUCCESS) continue;
+            const pos = Anchor.position(item.anchor) orelse continue;
+
             const row = @as(i64, pos.y) - @as(i64, @intCast(bar.offset));
             var image = item.image;
             if (row >= bar.len or row * line_height + @as(i64, @intCast(image.height)) <= 0) continue;
@@ -1379,9 +1356,9 @@ pub const Terminal = struct {
     }
 
     const Placement = struct {
-        anchor: c.GhosttyTrackedGridRef,
+        anchor: ?Anchor,
         image: Sixel.Image,
-        screen: c.GhosttyTerminalScreen,
+        screen: c.ScreenSet.Key,
         painted: usize,
         serial: u64,
         storage: *ImageStorage,
@@ -1397,19 +1374,17 @@ pub const Terminal = struct {
         }
 
         fn deinit(self: Placement) void {
-            c.ghostty_tracked_grid_ref_free(self.anchor);
+            Anchor.release(self.anchor);
             self.storage.release();
         }
     };
 
     pub fn isAlternate(self: Terminal) !bool {
-        return try self.activeScreen() == c.GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
+        return try self.activeScreen() == .alternate;
     }
 
-    fn activeScreen(self: Terminal) !c.GhosttyTerminalScreen {
-        var screen: c.GhosttyTerminalScreen = undefined;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) != c.GHOSTTY_SUCCESS) return error.ModeUnavailable;
-        return screen;
+    fn activeScreen(self: Terminal) !c.ScreenSet.Key {
+        return self.handle.screens.active_key;
     }
 
     fn retire(self: Terminal, index: usize) void {
@@ -1421,22 +1396,17 @@ pub const Terminal = struct {
     fn moveRectCursor(self: Terminal, row: u16, col: u16) void {
         var buf: [24]u8 = undefined;
         const cup = std.fmt.bufPrint(&buf, "\x1b[{d};{d}H", .{ row, col }) catch unreachable;
-        c.ghostty_terminal_vt_write(self.handle, cup.ptr, cup.len);
+        self.output.engine.stream.nextSlice(cup);
     }
 
     // CUP clears pending wrap. Reprint the post-edit edge grapheme to arm
     // autowrap again, without borrowing the application's saved cursor.
     fn restoreRectWrap(self: Terminal, caret: Cell, origin: Cell) !void {
-        const pos = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_ACTIVE, .value = .{ .coordinate = .{ .x = caret.x, .y = caret.y } } };
-        var ref: c.GhosttyGridRef = undefined;
-        var cell: c.GhosttyCell = undefined;
-        var width: c.GhosttyCellWide = undefined;
-        var saved: c.GhosttyStyle = undefined;
-        if (c.ghostty_terminal_grid_ref(self.handle, pos, &ref) != c.GHOSTTY_SUCCESS or
-            c.ghostty_grid_ref_cell(&ref, &cell) != c.GHOSTTY_SUCCESS or
-            c.ghostty_cell_get(cell, c.GHOSTTY_CELL_DATA_WIDE, &width) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_SGR_STYLE, &saved) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
-        const back: u16 = @intFromBool(width == c.GHOSTTY_CELL_WIDE_SPACER_TAIL);
+        const ref = self.pages().pin(.{ .active = .{ .x = caret.x, .y = caret.y } }) orelse return error.InvalidCell;
+        const width = ref.rowAndCell().cell.wide;
+        const saved = self.handle.screens.active.cursor.style;
+
+        const back: u16 = @intFromBool(width == .spacer_tail);
         if (caret.x < origin.x + back or caret.y < origin.y) return;
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(Output.alloc);
@@ -1444,8 +1414,8 @@ pub const Terminal = struct {
         var sgr: [128]u8 = undefined;
         const restore = styleSequence(saved, &sgr);
         self.moveRectCursor(caret.y - origin.y + 1, caret.x - back - origin.x + 1);
-        c.ghostty_terminal_vt_write(self.handle, line.items.ptr, line.items.len);
-        c.ghostty_terminal_vt_write(self.handle, restore.ptr, restore.len);
+        self.output.engine.stream.nextSlice(line.items);
+        self.output.engine.stream.nextSlice(restore);
     }
 
     // libghostty-vt 1.0.1 has no rectangular editing API. Use ordinary
@@ -1474,12 +1444,11 @@ pub const Terminal = struct {
         if (top > bottom or left > right) return;
         const caret = try self.insertionCell();
         var origin = Cell{ .x = 0, .y = 0 };
-        var pending = false;
-        _ = c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &pending);
-        var insert = c.GhosttyTerminalModeConfig{ .mode = c.ghostty_mode_new(4, true) };
-        const pause_insert = (pending or op != 'z') and c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_MODE, &insert) == c.GHOSTTY_SUCCESS and insert.value;
-        if (pause_insert) c.ghostty_terminal_vt_write(self.handle, "\x1b[4l", 4);
-        defer if (pause_insert) c.ghostty_terminal_vt_write(self.handle, "\x1b[4h", 4);
+        const pending = self.handle.screens.active.cursor.pending_wrap;
+        const pause_insert = (pending or op != 'z') and self.handle.modes.get(.insert);
+
+        if (pause_insert) self.output.engine.stream.nextSlice("\x1b[4l");
+        defer if (pause_insert) self.output.engine.stream.nextSlice("\x1b[4h");
         defer {
             self.moveRectCursor((caret.y -| origin.y) + 1, (caret.x -| origin.x) + 1);
             if (pending) self.restoreRectWrap(caret, origin) catch {};
@@ -1503,11 +1472,11 @@ pub const Terminal = struct {
             if (y > rows or x > cols or (copy and y == top and x == left)) return;
             const height = @min(last_row - top, rows - y) + 1;
             const span = @min(width, cols - x + 1);
-            var saved: c.GhosttyStyle = undefined;
-            if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_SGR_STYLE, &saved) != c.GHOSTTY_SUCCESS) return error.CursorUnavailable;
+            const saved = self.handle.screens.active.cursor.style;
+
             var sgr: [128]u8 = undefined;
             const restore = styleSequence(saved, &sgr);
-            defer c.ghostty_terminal_vt_write(self.handle, restore.ptr, restore.len);
+            defer self.output.engine.stream.nextSlice(restore);
             var line: std.ArrayList(u8) = .empty;
             defer line.deinit(Output.alloc);
             for (0..height) |i| {
@@ -1516,7 +1485,7 @@ pub const Terminal = struct {
                 try self.copyRow(&line, origin.y + (top - 1) + delta, origin.x + (left - 1), span, op, if (attributes) params[4..] else &.{});
                 self.moveRectCursor(y + delta, x);
                 if (copy) try self.eraseImages('X', span);
-                c.ghostty_terminal_vt_write(self.handle, line.items.ptr, line.items.len);
+                self.output.engine.stream.nextSlice(line.items);
             }
             return;
         }
@@ -1529,24 +1498,25 @@ pub const Terminal = struct {
         for (top..@as(usize, last_row) + 1) |row| {
             self.moveRectCursor(@intCast(row), left);
             try self.eraseImages('X', width);
-            c.ghostty_terminal_vt_write(self.handle, edit.ptr, edit.len);
+            self.output.engine.stream.nextSlice(edit);
         }
     }
 
-    fn styleSequence(style: c.GhosttyStyle, buf: *[128]u8) []const u8 {
+    fn styleSequence(style: c.Style, buf: *[128]u8) []const u8 {
         var w = std.Io.Writer.fixed(buf);
         w.writeAll("\x1b[0") catch unreachable;
-        for ([_]u8{ 1, 3, 2, 5, 7, 8, 9, 53 }, 0..) |code, bit| {
-            if (style.flags & (@as(u16, 1) << @intCast(bit)) != 0) w.print(";{d}", .{code}) catch unreachable;
+        inline for (.{ 1, 3, 2, 5, 7, 8, 9, 53 }, .{ "bold", "italic", "faint", "blink", "inverse", "invisible", "strikethrough", "overline" }) |code, field| {
+            if (@field(style.flags, field)) w.print(";{d}", .{code}) catch unreachable;
         }
-        const underline = (style.flags & c.GHOSTTY_STYLE_UNDERLINE_MASK) >> c.GHOSTTY_STYLE_UNDERLINE_SHIFT;
+        const underline = @backingInt(style.flags.underline);
+
         if (underline != 0) w.print(";4:{d}", .{underline}) catch unreachable;
         w.writeByte('m') catch unreachable;
-        for ([_]u8{ 38, 48, 58 }, [_]c.GhosttyStyleColor{ style.fg_color, style.bg_color, style.underline_color }) |code, color| {
+        for ([_]u8{ 38, 48, 58 }, [_]c.Style.Color{ style.fg_color, style.bg_color, style.underline_color }) |code, color| {
             switch (color.tag) {
-                c.GHOSTTY_STYLE_COLOR_PALETTE => w.print("\x1b[{d};5;{d}m", .{ code, color.value.palette }) catch unreachable,
-                c.GHOSTTY_STYLE_COLOR_RGB => {
-                    const rgb = color.value.rgb;
+                .palette => w.print("\x1b[{d};5;{d}m", .{ code, color.value().palette }) catch unreachable,
+                .rgb => {
+                    const rgb = color.value().rgb;
                     w.print("\x1b[{d};2;{d};{d};{d}m", .{ code, rgb.r, rgb.g, rgb.b }) catch unreachable;
                 },
                 else => {},
@@ -1564,17 +1534,13 @@ pub const Terminal = struct {
         return false;
     }
 
-    fn rectAttributes(style: *c.GhosttyStyle, op: u8, params: []const u16) void {
+    fn rectAttributes(style: *c.Style, op: u8, params: []const u16) void {
         for (params) |param| {
-            inline for (.{ 1, 4, 5, 7 }, .{ 22, 24, 25, 27 }, .{ c.GHOSTTY_STYLE_FLAG_BOLD, c.GHOSTTY_STYLE_UNDERLINE_MASK, c.GHOSTTY_STYLE_FLAG_BLINK, c.GHOSTTY_STYLE_FLAG_INVERSE }) |on, off, mask| {
-                const bit: u16 = if (on == 4) 1 << c.GHOSTTY_STYLE_UNDERLINE_SHIFT else mask;
-                if (op == 't') {
-                    if (param == 0 or param == on) {
-                        if (style.flags & mask != 0) style.flags &= ~@as(u16, mask) else style.flags |= bit;
-                    }
-                } else if (param == 0 or param == off) {
-                    style.flags &= ~@as(u16, mask);
-                } else if (param == on and style.flags & mask == 0) style.flags |= bit;
+            inline for (.{ 1, 4, 5, 7 }, .{ 22, 24, 25, 27 }, .{ "bold", "underline", "blink", "inverse" }) |on, off, field| {
+                const flag = &@field(style.flags, field);
+                const active = if (on == 4) flag.* != .none else flag.*;
+                const next = if (op == 't') (if (param == 0 or param == on) !active else active) else if (param == 0 or param == off) false else active or param == on;
+                if (active != next) flag.* = if (on == 4) (if (next) .single else .none) else next;
             }
         }
     }
@@ -1592,39 +1558,33 @@ pub const Terminal = struct {
         if (osc.link_len > osc.link.len) return error.InvalidLink;
         if (osc.link_len != 0) try line.appendSlice(Output.alloc, close);
         var protected = self.output.observer.protected;
-        var ids = LinkIds{};
-        defer ids.deinit();
+
         var last_uri: [4096]u8 = undefined;
         var last_id_len: usize = 0;
         var last_len: usize = 0;
-        var previous: ?c.GhosttyStyle = null;
+        var previous: ?c.Style = null;
         var x = left;
         const end = left + span;
         while (x < end) : (x += 1) {
-            var ref: c.GhosttyGridRef = undefined;
-            const pos = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_ACTIVE, .value = .{ .coordinate = .{ .x = x, .y = y } } };
-            var style: c.GhosttyStyle = undefined;
-            var cell: c.GhosttyCell = undefined;
-            var width: c.GhosttyCellWide = undefined;
-            if (c.ghostty_terminal_grid_ref(self.handle, pos, &ref) != c.GHOSTTY_SUCCESS or
-                c.ghostty_grid_ref_style(&ref, &style) != c.GHOSTTY_SUCCESS or
-                c.ghostty_grid_ref_cell(&ref, &cell) != c.GHOSTTY_SUCCESS or
-                c.ghostty_cell_get(cell, c.GHOSTTY_CELL_DATA_WIDE, &width) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
+            const ref = self.pages().pin(.{ .active = .{ .x = x, .y = y } }) orelse return error.InvalidCell;
+            const cell = ref.rowAndCell().cell;
+            var style = ref.style(cell);
+            const width = cell.wide;
+
             const old_flags = style.flags;
             rectAttributes(&style, op, attrs);
-            if (previous == null or !std.mem.eql(u8, std.mem.asBytes(&previous.?), std.mem.asBytes(&style))) {
+            if (previous == null or !std.meta.eql(previous.?, style)) {
                 var sgr: [128]u8 = undefined;
                 try line.appendSlice(Output.alloc, styleSequence(style, &sgr));
                 previous = style;
             }
             var local: [64]u32 = undefined;
-            var n: usize = 0;
-            const status = c.ghostty_grid_ref_graphemes(&ref, &local, local.len, &n);
-            if (status != c.GHOSTTY_SUCCESS and status != c.GHOSTTY_OUT_OF_SPACE) return error.InvalidCell;
-            const wide = width == c.GHOSTTY_CELL_WIDE_WIDE;
+            var n = readPoints(ref, &local);
+
+            const wide = width == .wide;
             // An erased cell has no grapheme. Materialize a styled space only
             // when the edit changes it, never in place of half a wide glyph.
-            if (n == 0 and width == c.GHOSTTY_CELL_WIDE_NARROW and (op == 'w' or old_flags != style.flags)) {
+            if (n == 0 and width == .narrow and (op == 'w' or !std.meta.eql(old_flags, style.flags))) {
                 local[0] = ' ';
                 n = 1;
             }
@@ -1633,16 +1593,17 @@ pub const Terminal = struct {
                 if (x + 1 < end) try line.appendSlice(Output.alloc, "\x1b[C");
                 continue;
             }
-            var target: bool = false;
-            if (c.ghostty_cell_get(cell, c.GHOSTTY_CELL_DATA_PROTECTED, &target) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
+            const target = cell.protected;
+
             if (target != protected) {
                 try line.appendSlice(Output.alloc, if (target) "\x1b[1\"q" else "\x1b[0\"q");
                 protected = target;
             }
-            var uri: [4096]u8 = undefined;
-            var len: usize = 0;
-            if (op != 'v' and c.ghostty_grid_ref_hyperlink_uri(&ref, &uri, uri.len, &len) != c.GHOSTTY_SUCCESS) return error.InvalidLink;
-            const id = if (len != 0) (try ids.readRef(self, ref)) orelse "" else "";
+            const uri = if (op != 'v') linkField(ref, false) orelse "" else "";
+            const len = uri.len;
+            if (len > 4096) return error.InvalidLink;
+
+            const id = if (len != 0) linkField(ref, true) orelse "" else "";
             if (id.len > last_uri.len - len) return error.InvalidLink;
             if (!std.mem.eql(u8, last_uri[0..last_len], uri[0..len]) or
                 !std.mem.eql(u8, last_uri[last_len..][0..last_id_len], id))
@@ -1660,7 +1621,7 @@ pub const Terminal = struct {
             }
             const points = if (n <= local.len) local[0..n] else try Output.alloc.alloc(u32, n);
             defer if (points.len > local.len) Output.alloc.free(points);
-            if (status == c.GHOSTTY_OUT_OF_SPACE and c.ghostty_grid_ref_graphemes(&ref, points.ptr, points.len, &n) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
+            if (n > local.len) _ = readPoints(ref, points);
             for (points) |cp| {
                 if (cp < 32 or (cp >= 127 and cp < 160) or cp > 0x10ffff) return error.InvalidCell;
                 var encoded: [4]u8 = undefined;
@@ -1677,9 +1638,9 @@ pub const Terminal = struct {
     fn eraseImages(self: Terminal, op: u8, n: u16) !void {
         if (self.output.images.items.len == 0) return;
         const screen = try self.activeScreen();
-        const caret = (try self.screenCursor()).value.coordinate;
-        var active_y: u16 = 0;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_Y, &active_y) != c.GHOSTTY_SUCCESS) return error.CursorUnavailable;
+        const caret = try self.screenCursor();
+        const active_y = self.handle.screens.active.cursor.y;
+
         const top = caret.y -| active_y;
         const geom = self.output.geometry;
         const cw: usize = @max(1, geom.cell_width);
@@ -1688,16 +1649,16 @@ pub const Terminal = struct {
         while (i != 0) {
             i -= 1;
             const item = &self.output.images.items[i];
-            if (op == 'c' or ((op == 'h' or op == 'l') and item.screen == c.GHOSTTY_TERMINAL_SCREEN_ALTERNATE)) {
+            if (op == 'c' or ((op == 'h' or op == 'l') and item.screen == .alternate)) {
                 self.retire(i);
                 continue;
             }
             if (item.screen != screen or op == 'h' or op == 'l') continue;
-            var pos: c.GhosttyPointCoordinate = undefined;
-            if (c.ghostty_tracked_grid_ref_point(item.anchor, c.GHOSTTY_POINT_TAG_SCREEN, &pos) != c.GHOSTTY_SUCCESS) {
+            const pos = Anchor.position(item.anchor) orelse {
                 self.retire(i);
                 continue;
-            }
+            };
+
             const img = item.image;
             // ED 2 discards even the off-grid tail of a bitmap anchored on
             // the active screen. Keep the history portion of straddling images.
@@ -1744,14 +1705,11 @@ pub const Terminal = struct {
         const out = self.output;
         const image = try Sixel.decodeWithState(&out.graphics, Output.alloc, out.dcs.items, out.sixel_colors, out.sixel_bg);
         errdefer image.deinit(Output.alloc);
-        var pos: c.GhosttyPointCoordinate = .{};
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_X, &pos.x) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_Y, &pos.y) != c.GHOSTTY_SUCCESS) return error.CursorUnavailable;
-        if (out.graphics.display) pos = .{};
-        const point = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_ACTIVE, .value = .{ .coordinate = pos } };
-        var anchor: c.GhosttyTrackedGridRef = null;
-        if (c.ghostty_terminal_grid_ref_track(self.handle, point, &anchor) != c.GHOSTTY_SUCCESS) return error.CursorUnavailable;
-        errdefer c.ghostty_tracked_grid_ref_free(anchor);
+        const caret = try self.insertionCell();
+        const pos = c.Coordinate{ .x = if (out.graphics.display) 0 else caret.x, .y = if (out.graphics.display) 0 else caret.y };
+        const anchor = try Anchor.track(self, .{ .active = pos });
+
+        errdefer Anchor.release(anchor);
         while (out.images.items.len >= 256 or out.pixel_count + image.pixels.len > 16 * 1024 * 1024) {
             self.retire(0);
         }
@@ -1775,19 +1733,19 @@ pub const Terminal = struct {
         while (left != 0) {
             const count: usize = @min(left, indices.len);
             const bytes = std.mem.sliceAsBytes(indices[0..count]);
-            c.ghostty_terminal_vt_write(self.handle, bytes.ptr, bytes.len);
+            self.output.engine.stream.nextSlice(bytes);
             left -= count;
         }
         var buf: [32]u8 = undefined;
         if (up != 0) {
             const move = std.fmt.bufPrint(&buf, "\x1b[{d}A", .{up}) catch unreachable;
-            c.ghostty_terminal_vt_write(self.handle, move.ptr, move.len);
+            self.output.engine.stream.nextSlice(move);
         }
         if (right != 0) {
             const move = std.fmt.bufPrint(&buf, "\x1b[{d}C", .{right}) catch unreachable;
-            c.ghostty_terminal_vt_write(self.handle, move.ptr, move.len);
+            self.output.engine.stream.nextSlice(move);
         }
-        if (pending_escape) c.ghostty_terminal_vt_write(self.handle, "\x1b", 1);
+        if (pending_escape) self.output.engine.stream.nextSlice("\x1b");
     }
 
     fn feed(self: Terminal, bytes: []const u8) void {
@@ -1798,28 +1756,28 @@ pub const Terminal = struct {
         const out = self.output;
         var remaining = bytes;
         while (remaining.len != 0) {
-            var stop: c.GhosttyTerminalWriteStop = undefined;
-            var boundaries: u32 = c.GHOSTTY_TERMINAL_BOUNDARY_DCS_START | c.GHOSTTY_TERMINAL_BOUNDARY_DCS_END |
-                c.GHOSTTY_TERMINAL_BOUNDARY_OSC_START | c.GHOSTTY_TERMINAL_BOUNDARY_OSC_END;
-            if (stop_at_ground) boundaries |= c.GHOSTTY_TERMINAL_BOUNDARY_GROUND;
+            var boundaries = c.StreamBoundary.Set.initMany(&.{ .dcs_start, .dcs_end, .osc_start, .osc_end });
+            if (stop_at_ground) boundaries.insert(.ground);
             const before = out.clipboard.count;
-            const result = c.ghostty_terminal_vt_write_until(self.handle, remaining.ptr, remaining.len, boundaries, &stop);
-            if ((result != c.GHOSTTY_SUCCESS and result != c.GHOSTTY_NO_VALUE) or stop.consumed == 0) break;
+            const stop = out.engine.stream.nextSliceUntil(remaining, boundaries) orelse c.StreamBoundary.Stop{ .consumed = remaining.len, .reached = .empty };
+            if (stop.consumed == 0) break;
+            const reason = if (stop.end) |e| e.reason else null;
+
             // Clipboard callbacks run inside vt_write_until, before it reports
             // the OSC terminator. Tag only requests from this sequence.
-            if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_END != 0 and stop.end == c.GHOSTTY_TERMINAL_STRING_END_BEL and out.clipboard.count > before) {
+            if (stop.reached.contains(.osc_end) and reason == .bel and out.clipboard.count > before) {
                 for (out.clipboard.items[before..out.clipboard.count]) |*request| request.bel = true;
             }
             if (out.osc_colors.collecting) {
-                const done = stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_END != 0;
-                out.osc_colors.consume(remaining[0 .. stop.consumed - @as(usize, @intFromBool(done))], if (done) stop.end else null, self);
+                const done = stop.reached.contains(.osc_end);
+                out.osc_colors.consume(remaining[0 .. stop.consumed - @as(usize, @intFromBool(done))], if (done) reason else null, self);
             }
             if (out.multi.active) {
-                const done = stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_END != 0;
-                out.multi.consume(remaining[0 .. stop.consumed - @as(usize, @intFromBool(done))], if (done) stop.end else null, out);
+                const done = stop.reached.contains(.osc_end);
+                out.multi.consume(remaining[0 .. stop.consumed - @as(usize, @intFromBool(done))], if (done) reason else null, out);
             }
-            if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_END != 0) out.clipboard_started = false;
-            if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_START != 0) {
+            if (stop.reached.contains(.osc_end)) out.clipboard_started = false;
+            if (stop.reached.contains(.osc_start)) {
                 out.osc_colors.collecting = true;
                 out.osc_colors.used = 0;
                 out.osc_colors.overflow = false;
@@ -1827,14 +1785,14 @@ pub const Terminal = struct {
                 out.multi.active = out.clipboard_started;
             }
             if (out.kitty.collecting) {
-                const done = stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_END != 0;
-                out.kitty.consume(remaining[0 .. stop.consumed - @as(usize, @intFromBool(done))], if (done) stop.end else null, &out.alerts) catch {
+                const done = stop.reached.contains(.osc_end);
+                out.kitty.consume(remaining[0 .. stop.consumed - @as(usize, @intFromBool(done))], if (done) reason else null, &out.alerts) catch {
                     if (out.kitty.protocol == .kitty) out.kitty.clear();
                     out.kitty.endPacket();
                 };
             }
-            if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_START != 0) out.kitty.collecting = true;
-            const end = stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_DCS_END != 0;
+            if (stop.reached.contains(.osc_start)) out.kitty.collecting = true;
+            const end = stop.reached.contains(.dcs_end);
             if (out.collecting) {
                 const chunk = remaining[0 .. stop.consumed - @as(usize, @intFromBool(end))];
                 const first = if (out.dcs.items.len != 0) out.dcs.items[0] else if (chunk.len != 0) chunk[0] else 0;
@@ -1846,25 +1804,25 @@ pub const Terminal = struct {
                         out.collecting = false;
                     };
                 }
-                if (out.collecting and end and (stop.end == c.GHOSTTY_TERMINAL_STRING_END_ST_ESC or stop.end == c.GHOSTTY_TERMINAL_STRING_END_ST_C1)) {
+                if (out.collecting and end and (reason == .st_esc or reason == .st_c1)) {
                     const data = out.dcs.items;
                     if (std.mem.startsWith(u8, data, "+q")) {
                         out.capabilities.finish(data[2..], &out.alerts);
                     } else if (std.mem.eql(u8, data, "=1s") or std.mem.eql(u8, data, "=2s")) {
                         self.setRenderHold(data[1] == '1') catch {};
-                    } else if (out.sixel_enabled) self.placeImage(stop.end == c.GHOSTTY_TERMINAL_STRING_END_ST_ESC) catch {};
+                    } else if (out.sixel_enabled) self.placeImage(reason == .st_esc) catch {};
                 }
                 if (end or !out.collecting) {
                     out.collecting = false;
                     out.dcs.clearAndFree(Output.alloc);
                 }
             }
-            if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_DCS_START != 0) {
+            if (stop.reached.contains(.dcs_start)) {
                 out.collecting = true;
                 out.capabilities.used = 0;
             }
             remaining = remaining[stop.consumed..];
-            if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_GROUND != 0) break;
+            if (stop.reached.contains(.ground)) break;
         }
         return bytes.len - remaining.len;
     }
@@ -1890,23 +1848,23 @@ pub const Terminal = struct {
         fn emitScalar(term: Terminal, bytes: []const u8, comptime in_osc: bool) void {
             // An OSC payload has already passed the outer stream observer.
             // Feeding it back through that observer would corrupt packet state.
-            if (in_osc) c.ghostty_terminal_vt_write(term.handle, bytes.ptr, bytes.len) else term.writeRaw(bytes);
+            if (in_osc) term.output.engine.stream.nextSlice(bytes) else term.writeRaw(bytes);
         }
 
         fn scalar(s: *WidthState, term: Terminal, bytes: []const u8, cp: u21, comptime in_osc: bool) void {
-            var ground = false;
             if (cp < 0xa0 and cp >= 127 or
-                c.ghostty_terminal_get(term.handle, c.GHOSTTY_TERMINAL_DATA_VT_GROUND, &ground) != c.GHOSTTY_SUCCESS or !ground or
+                !term.output.engine.stream.ground() or
                 !(term.privateMode(2027) catch false))
             {
                 s.count = 0;
                 return emitScalar(term, bytes, in_osc);
             }
-            const width = c.ghostty_unicode_codepoint_width(cp);
+            const width = c.unicode.codepointWidth(cp);
             if (s.count == s.points.len) s.count = 0;
             s.points[s.count] = cp;
-            var natural: u8 = 0;
-            if (s.count == 0 or c.ghostty_unicode_grapheme_width(&s.points, s.count + 1, &natural) != s.count + 1) {
+            const cluster = c.unicode.graphemeWidth(u32, s.points[0 .. s.count + 1]);
+            const natural = cluster.width;
+            if (s.count == 0 or cluster.len != s.count + 1) {
                 s.count = @intFromBool(width != 0);
                 s.points[0] = cp;
                 s.columns = width;
@@ -1922,8 +1880,8 @@ pub const Terminal = struct {
             // Replace the cluster printed so far, including when its base
             // arrived in a previous ConPTY read. Do not move out of this row.
             const pos = term.insertionCell() catch return;
-            var wrap = false;
-            if (c.ghostty_terminal_get(term.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &wrap) != c.GHOSTTY_SUCCESS) return;
+            const wrap = term.handle.screens.active.cursor.pending_wrap;
+
             const back = s.columns -| @as(u16, @intFromBool(wrap));
             if (pos.x < back) {
                 s.count = 0;
@@ -1934,12 +1892,12 @@ pub const Terminal = struct {
             for (s.points[0..s.count]) |point| len += std.unicode.utf8Encode(@intCast(point), raw[len..]) catch unreachable;
             var motion: [16]u8 = undefined;
             const move = std.fmt.bufPrint(&motion, "\x1b[{d}G", .{pos.x - back + 1}) catch unreachable;
-            c.ghostty_terminal_vt_write(term.handle, move.ptr, move.len);
-            var insert = c.GhosttyTerminalModeConfig{ .mode = c.ghostty_mode_new(4, true) };
-            if (c.ghostty_terminal_get(term.handle, c.GHOSTTY_TERMINAL_DATA_MODE, &insert) == c.GHOSTTY_SUCCESS and insert.value) {
+            term.output.engine.stream.nextSlice(move);
+            if (term.handle.modes.get(.insert)) {
+
                 // Undo only the provisional cells before inserting the full span.
                 const remove = std.fmt.bufPrint(&motion, "\x1b[{d}P", .{s.columns}) catch unreachable;
-                c.ghostty_terminal_vt_write(term.handle, remove.ptr, remove.len);
+                term.output.engine.stream.nextSlice(remove);
             }
             OscColors.printSized(term, raw[0..len], desired);
             s.columns = desired;
@@ -2006,8 +1964,8 @@ pub const Terminal = struct {
             out.screen_generation +%= 1;
         }
         const caret = self.insertionCell() catch Cell{ .x = 0, .y = 0 };
-        var pending = false;
-        _ = c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &pending);
+        const pending = self.handle.screens.active.cursor.pending_wrap;
+
         self.feed(keys ++ "\x1b[>4n\x1b>\x1b[4l\x1b[?1;5;6;9;1000;1001;1002;1003;1004;1005;1006;1015;1016;2004;2033l" ++
             "\x1b[?7;25;45;1035h\x1b[0\"q\x0f\x1b(B\x1b)B\x1b*B\x1b+B\x1b[r\x1b]22;\x07");
         self.moveRectCursor(caret.y + 1, caret.x + 1);
@@ -2020,7 +1978,7 @@ pub const Terminal = struct {
         out.app_id_dirty = false;
         for (out.titles[0..out.title_depth]) |saved| Output.alloc.free(saved);
         out.title_depth = 0;
-        _ = c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_TITLE, null);
+        self.handle.setTitle("") catch {};
         out.title_dirty = true;
         while (out.images.items.len != 0) self.retire(out.images.items.len - 1);
         out.kitty.clear();
@@ -2086,8 +2044,8 @@ pub const Terminal = struct {
         pending_reset: bool = false,
 
         fn syncReset(self: *Tabs, term: Terminal) void {
-            var ground = false;
-            if (c.ghostty_terminal_get(term.handle, c.GHOSTTY_TERMINAL_DATA_VT_GROUND, &ground) != c.GHOSTTY_SUCCESS or !ground) return;
+            if (!term.output.engine.stream.ground()) return;
+
             self.pending_reset = false;
             term.feed("\x1b[?5W");
         }
@@ -2188,8 +2146,8 @@ pub const Terminal = struct {
     }
 
     fn repeatCharacter(self: Terminal, requested: u32) void {
-        const cols = self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS) catch return self.feed("\x18");
-        const rows = self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS) catch return self.feed("\x18");
+        const cols = self.dimension(.cols) catch return self.feed("\x18");
+        const rows = self.dimension(.rows) catch return self.feed("\x18");
         const count = @min(@max(1, requested), @as(u32, cols) * rows, 65535);
         if (self.repeatCluster(count) catch false) return;
         // Keep the native REP path for single scalars and character sets.
@@ -2203,19 +2161,19 @@ pub const Terminal = struct {
     // from the active grid before any repeated output can scroll it away.
     fn repeatCluster(self: Terminal, count: u32) !bool {
         var at = try self.insertionCell();
-        var wrap = false;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &wrap) != c.GHOSTTY_SUCCESS) return false;
+        const wrap = self.handle.screens.active.cursor.pending_wrap;
+
         if (!wrap) {
             if (at.x == 0) return false;
             at.x -= 1;
         }
-        const pos = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_ACTIVE, .value = .{ .coordinate = .{ .x = at.x, .y = at.y } } };
-        var ref: c.GhosttyGridRef = undefined;
-        if (c.ghostty_terminal_grid_ref(self.handle, pos, &ref) != c.GHOSTTY_SUCCESS) return false;
+        const ref = self.pages().pin(.{ .active = .{ .x = at.x, .y = at.y } }) orelse return false;
+
         const head = try self.refBoundary(ref, true);
         var points: [64]u32 = undefined;
-        var n: usize = 0;
-        if (c.ghostty_grid_ref_graphemes(&head, &points, points.len, &n) != c.GHOSTTY_SUCCESS or n <= 1) return false;
+        const n = readPoints(head, &points);
+        if (n <= 1 or n > points.len) return false;
+
         if (self.composition(points[0..n])) |sized| {
             if (sized.columns == 0) return false;
             self.feed("\x18");
@@ -2254,8 +2212,7 @@ pub const Terminal = struct {
                 if (bytes.len - i >= 2 and bytes[i + 1] != '[' and bytes[i + 1] != 'c' and bytes[i + 1] != 'H' and bytes[i + 1] >= 0x30 and bytes[i + 1] <= 0x7e) continue;
                 if (i > start) self.feed(bytes[start..i]);
                 start = i;
-                var ground = false;
-                if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_VT_GROUND, &ground) != c.GHOSTTY_SUCCESS or !ground) continue;
+                if (!self.output.engine.stream.ground()) continue;
             }
             const rectangle = mode.phase == .rectangle;
             const private_params = mode.phase == .params;
@@ -2451,8 +2408,8 @@ pub const Terminal = struct {
                 out.title_depth += 1;
             } else if (out.title_depth > 0) {
                 const saved = out.titles[out.title_depth - 1];
-                const value: c.GhosttyString = .{ .ptr = saved.ptr, .len = saved.len };
-                if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_TITLE, if (saved.len == 0) null else &value) != c.GHOSTTY_SUCCESS) return;
+                self.handle.setTitle(saved) catch return;
+
                 out.title_depth -= 1;
                 Output.alloc.free(saved);
                 out.title_dirty = true;
@@ -2483,11 +2440,11 @@ pub const Terminal = struct {
             @as(u64, width) * cols > std.math.maxInt(u32) or
             @as(u64, height) * rows > std.math.maxInt(u32))
             return error.InvalidGeometry;
-        const geometry = c.GhosttySizeReportSize{ .columns = cols, .rows = rows, .cell_width = width, .cell_height = height };
+        const geometry = c.size_report.Size{ .columns = cols, .rows = rows, .cell_width = width, .cell_height = height };
         if (std.meta.eql(self.output.geometry, geometry)) return;
         self.output.revision +%= 1;
-        if (c.ghostty_terminal_resize(self.handle, cols, rows, width, height) != c.GHOSTTY_SUCCESS)
-            return error.ResizeFailed;
+        try self.output.engine.stream.handler.resize(.{ .cols = cols, .rows = rows, .cell_size_px = .{ .width = width, .height = height } });
+
         if (cols != self.output.geometry.columns or rows != self.output.geometry.rows) {
             self.output.tabs = .{ .pending_reset = true };
             self.output.tabs.syncReset(self);
@@ -2498,14 +2455,13 @@ pub const Terminal = struct {
     pub const Cell = struct { x: u16, y: u16 };
 
     pub fn graphemeDefault(self: Terminal, enabled: bool) !void {
-        const mode = c.GhosttyTerminalModeConfig{ .mode = c.GHOSTTY_MODE_GRAPHEME_CLUSTER, .value = enabled };
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &mode) != c.GHOSTTY_SUCCESS) return error.ModeUnavailable;
+        self.handle.modes.setDefault(.grapheme_cluster, enabled);
+
         self.output.grapheme_default = enabled;
     }
 
     pub fn alternateScrollDefault(self: Terminal, enabled: bool) !void {
-        var mode = c.GhosttyTerminalModeConfig{ .mode = c.ghostty_mode_new(1007, false), .value = enabled };
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &mode) != c.GHOSTTY_SUCCESS) return error.ModeUnavailable;
+        self.handle.modes.setDefault(c.modes.modeFromInt(1007, false).?, enabled);
     }
 
     extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
@@ -2519,10 +2475,8 @@ pub const Terminal = struct {
 
     fn setRenderHold(self: Terminal, held: bool) !void {
         // The mode setter bypasses the render-hold callback.
-        const mode = c.GhosttyTerminalModeConfig{ .mode = c.ghostty_mode_new(2026, false), .value = held };
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_MODE, &mode) != c.GHOSTTY_SUCCESS)
-            return error.ModeUnavailable;
-        Output.renderHold(self.handle, self.output, held);
+        self.handle.modes.set(c.modes.modeFromInt(2026, false).?, held);
+        Output.renderHold(&self.output.engine.stream.handler, held);
     }
 
     fn themeReport(self: Terminal) []const u8 {
@@ -2554,16 +2508,13 @@ pub const Terminal = struct {
 
     fn privateMode(self: Terminal, number: u16) !bool {
         if (number == 12) return self.output.observer.cursor_blink;
-        var mode = c.GhosttyTerminalModeConfig{ .mode = c.ghostty_mode_new(number, false) };
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_MODE, &mode) != c.GHOSTTY_SUCCESS)
-            return error.ModeUnavailable;
-        return mode.value;
+        return self.handle.modes.get(c.modes.modeFromInt(number, false) orelse return error.ModeUnavailable);
     }
 
     pub fn paste(self: Terminal, payload: []u8, output: []u8, confirmed: bool) ![]const u8 {
         if (payload.len == 0) return &.{};
         const bracketed = try self.privateMode(2004);
-        if (!confirmed and !bracketed and (std.mem.indexOfScalar(u8, payload, '\r') != null or !c.ghostty_paste_is_safe(payload.ptr, payload.len)))
+        if (!confirmed and !bracketed and (std.mem.indexOfScalar(u8, payload, '\r') != null or !c.input.isSafePaste(payload)))
             return error.ConfirmPaste;
         var len: usize = 0;
         var i: usize = 0;
@@ -2586,10 +2537,9 @@ pub const Terminal = struct {
             payload[len] = if (byte == '\r') '\n' else byte;
             len += 1;
         }
-        var written: usize = 0;
-        if (c.ghostty_paste_encode(payload.ptr, len, bracketed, output.ptr, output.len, &written) != c.GHOSTTY_SUCCESS)
-            return error.PasteEncodingFailed;
-        return output[0..written];
+        var w = std.Io.Writer.fixed(output);
+        c.input.encodePasteWriter(&w, payload[0..len], .{ .bracketed = bracketed }) catch return error.PasteEncodingFailed;
+        return w.buffered();
     }
 
     pub fn setFocused(self: Terminal, gained: bool) void {
@@ -2599,10 +2549,9 @@ pub const Terminal = struct {
     pub fn focus(self: Terminal, gained: bool, buf: []u8) ![]const u8 {
         self.setFocused(gained);
         if (!try self.privateMode(1004)) return &.{};
-        var n: usize = 0;
-        const event: c.GhosttyFocusEvent = if (gained) c.GHOSTTY_FOCUS_GAINED else c.GHOSTTY_FOCUS_LOST;
-        if (c.ghostty_focus_encode(event, buf.ptr, buf.len, &n) != c.GHOSTTY_SUCCESS) return error.FocusEncodingFailed;
-        return buf[0..n];
+        var w = std.Io.Writer.fixed(buf);
+        c.input.encodeFocus(&w, if (gained) .gained else .lost) catch return error.FocusEncodingFailed;
+        return w.buffered();
     }
 
     pub const Search = struct {
@@ -2718,13 +2667,13 @@ pub const Terminal = struct {
 
             fn run(self: *Smart, search: *Search, older: bool, preferred: ?u64) !void {
                 const t = search.terminal;
-                const cols = try t.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
-                var bar: c.GhosttyTerminalScrollbar = undefined;
-                if (c.ghostty_terminal_get(t.handle, c.GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
-                var selection: c.GhosttySelection = undefined;
+                const cols = try t.dimension(.cols);
+                const bar = t.pages().scrollbar();
                 var anchor: ?u64 = if (preferred) |start| start + 1 else null;
-                if (preferred == null and search.position != 0 and c.ghostty_terminal_get(t.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &selection) == c.GHOSTTY_SUCCESS)
-                    anchor = try t.screenOffset(selection.start, cols);
+                if (preferred == null and search.position != 0) {
+                    if (t.selectedPins()) |sel| anchor = try t.screenOffset(sel.start, cols);
+                }
+
                 if (self.revision == t.output.revision) {
                     if (self.count == 0) return search.restore();
                     if (anchor != null and search.position > 0 and search.position <= self.count) {
@@ -2745,25 +2694,20 @@ pub const Terminal = struct {
                     for (0..cols) |x| {
                         const pos = y * cols + x;
                         const ref = try t.screenRef(pos, cols);
-                        if (x == 0) {
-                            var row: c.GhosttyRow = undefined;
-                            if (c.ghostty_grid_ref_row(&ref, &row) != c.GHOSTTY_SUCCESS or c.ghostty_row_get(row, c.GHOSTTY_ROW_DATA_WRAP, &wrapped) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
-                        }
+                        if (x == 0) wrapped = try rowWraps(ref);
                         var buf: [16]u32 = undefined;
-                        var n: usize = 0;
-                        const status = c.ghostty_grid_ref_graphemes(&ref, &buf, buf.len, &n);
-                        if (status != c.GHOSTTY_SUCCESS and status != c.GHOSTTY_OUT_OF_SPACE) return error.SearchFailed;
+                        const n = readPoints(ref, &buf);
+
                         if (n == 0) {
-                            var cell: c.GhosttyCell = undefined;
-                            var width: c.GhosttyCellWide = undefined;
-                            if (c.ghostty_grid_ref_cell(&ref, &cell) != c.GHOSTTY_SUCCESS or c.ghostty_cell_get(cell, c.GHOSTTY_CELL_DATA_WIDE, &width) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
-                            if (width != c.GHOSTTY_CELL_WIDE_SPACER_HEAD and width != c.GHOSTTY_CELL_WIDE_SPACER_TAIL) pending += 1;
+                            const width = ref.rowAndCell().cell.wide;
+
+                            if (width != .spacer_head and width != .spacer_tail) pending += 1;
                             continue;
                         }
                         while (pending > 0) : (pending -= 1) self.feed(' ', pos - pending);
                         const points = if (n <= buf.len) buf[0..n] else try Output.alloc.alloc(u32, n);
                         defer if (points.len > buf.len) Output.alloc.free(points);
-                        if (status == c.GHOSTTY_OUT_OF_SPACE and c.ghostty_grid_ref_graphemes(&ref, points.ptr, points.len, &n) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
+                        if (n > buf.len) _ = readPoints(ref, points);
                         if (t.composition(points)) |sized| {
                             const view = std.unicode.Utf8View.init(sized.payload()) catch unreachable;
                             var it = view.iterator();
@@ -2782,18 +2726,18 @@ pub const Terminal = struct {
                 return selectHit(search, cols, bar, hit);
             }
 
-            fn selectHit(search: *Search, cols: u16, bar: c.GhosttyTerminalScrollbar, hit: Match) !void {
+            fn selectHit(search: *Search, cols: u16, bar: c.PageList.Scrollbar, hit: Match) !void {
                 const t = search.terminal;
                 const row = if (hit.first / cols < bar.offset) hit.first / cols else if (hit.last / cols >= bar.offset + bar.len) hit.last / cols + 1 - bar.len else bar.offset;
-                if (row != bar.offset and c.ghostty_terminal_scroll_viewport(t.handle, .{ .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW, .value = .{ .row = row } }) != c.GHOSTTY_SUCCESS) return error.ScrollFailed;
-                const selection = c.GhosttySelection{ .start = try t.refBoundary(try t.screenRef(hit.first, cols), true), .end = try t.refBoundary(try t.screenRef(hit.last, cols), false), .rectangle = false };
-                if (c.ghostty_terminal_set(t.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
+                if (row != bar.offset) t.handle.scrollViewport(.{ .row = row });
+                const selection = SpanPins{ .start = try t.refBoundary(try t.screenRef(hit.first, cols), true), .end = try t.refBoundary(try t.screenRef(hit.last, cols), false), .rectangle = false };
+                try t.applyPins(selection);
                 search.position = search.total - hit.ordinal + 1;
             }
         };
-        handle: c.GhosttySearch,
+        native: ?c.search.Terminal = null,
         terminal: Terminal,
-        origin: c.GhosttyTrackedGridRef = null,
+        origin: ?Anchor = null,
         origin_generation: u64,
         smart: ?Smart = null,
         searched_revision: ?u64 = null,
@@ -2801,23 +2745,17 @@ pub const Terminal = struct {
         position: usize = 0,
 
         pub fn init(terminal: Terminal) !Search {
-            var handle: c.GhosttySearch = null;
-            if (c.ghostty_search_new(null, &handle, terminal.handle) != c.GHOSTTY_SUCCESS)
-                return error.SearchFailed;
-            errdefer c.ghostty_search_free(handle);
-            return .{ .handle = handle, .terminal = terminal, .origin_generation = terminal.screenGeneration(), .origin = try trackOrigin(terminal) };
+            return .{ .terminal = terminal, .origin_generation = terminal.screenGeneration(), .origin = try trackOrigin(terminal) };
         }
 
-        fn trackOrigin(terminal: Terminal) !c.GhosttyTrackedGridRef {
-            var origin: c.GhosttyTerminalScrollbar = undefined;
-            if (c.ghostty_terminal_get(terminal.handle, c.GHOSTTY_TERMINAL_DATA_SCROLLBAR, &origin) != c.GHOSTTY_SUCCESS)
-                return error.SearchFailed;
-            var ref: c.GhosttyTrackedGridRef = null;
+        fn trackOrigin(terminal: Terminal) !?Anchor {
+            const origin = terminal.pages().scrollbar();
+
+            var ref: ?Anchor = null;
             // A null anchor follows live output. Otherwise track the first
             // visible cell, since reflow and pruning change absolute row numbers.
             if (origin.total - origin.len != origin.offset) {
-                const point = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_VIEWPORT, .value = .{ .coordinate = .{ .x = 0, .y = 0 } } };
-                if (c.ghostty_terminal_grid_ref_track(terminal.handle, point, &ref) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
+                ref = try Anchor.track(terminal, .{ .viewport = .{ .x = 0, .y = 0 } });
             }
             return ref;
         }
@@ -2828,7 +2766,7 @@ pub const Terminal = struct {
             const generation = self.terminal.screenGeneration();
             if (generation == self.origin_generation) return;
             const next = try trackOrigin(self.terminal);
-            if (self.origin != null) c.ghostty_tracked_grid_ref_free(self.origin);
+            if (self.origin != null) Anchor.release(self.origin);
             self.origin = next;
             self.origin_generation = generation;
             self.position = 0;
@@ -2837,9 +2775,9 @@ pub const Terminal = struct {
         }
 
         pub fn deinit(self: *Search) void {
-            if (self.origin != null) c.ghostty_tracked_grid_ref_free(self.origin);
+            if (self.origin != null) Anchor.release(self.origin);
             if (self.smart) |s| s.deinit();
-            c.ghostty_search_free(self.handle);
+            if (self.native) |*s| s.deinit(self.terminal.handle);
             self.* = undefined;
         }
 
@@ -2847,18 +2785,8 @@ pub const Terminal = struct {
             if (self.terminal.screenGeneration() != self.origin_generation) return;
             self.terminal.clearSelection();
             if (self.origin == null) return self.terminal.scroll(.bottom);
-            var point: c.GhosttyPointCoordinate = undefined;
-            switch (c.ghostty_tracked_grid_ref_point(self.origin, c.GHOSTTY_POINT_TAG_SCREEN, &point)) {
-                c.GHOSTTY_SUCCESS => {},
-                c.GHOSTTY_NO_VALUE => return self.terminal.scroll(.top),
-                else => return error.ScrollFailed,
-            }
-            const row = c.GhosttyTerminalScrollViewport{
-                .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
-                .value = .{ .row = point.y },
-            };
-            if (c.ghostty_terminal_scroll_viewport(self.terminal.handle, row) != c.GHOSTTY_SUCCESS)
-                return error.ScrollFailed;
+            const point = Anchor.position(self.origin) orelse return self.terminal.scroll(.top);
+            self.terminal.handle.scrollViewport(.{ .row = point.y });
         }
 
         pub fn update(self: *Search, query: []const u8) !void {
@@ -2872,11 +2800,10 @@ pub const Terminal = struct {
         pub fn begin(self: *Search, query: []const u8, older: bool, preferred: ?u64) !void {
             if (query.len != 0) try self.syncOrigin();
             const smart = try Smart.init(query, self.terminal.output.padding != null);
-            const needle = c.GhosttyString{ .ptr = query.ptr, .len = query.len };
-            if (c.ghostty_search_set(self.handle, c.GHOSTTY_SEARCH_OPT_NEEDLE, if (smart == null) &needle else null) != c.GHOSTTY_SUCCESS) {
-                if (smart) |s| s.deinit();
-                return error.SearchFailed;
-            }
+            const native = if (smart == null and query.len != 0) try c.search.Terminal.init(Output.alloc, query) else null;
+            if (self.native) |*s| s.deinit(self.terminal.handle);
+            self.native = native;
+
             if (self.smart) |s| s.deinit();
             self.smart = smart;
             self.total = 0;
@@ -2901,25 +2828,18 @@ pub const Terminal = struct {
             try self.syncOrigin();
             const t = self.terminal;
             if (self.smart) |*s| {
-                var selection: c.GhosttySelection = undefined;
                 var start: ?u64 = null;
-                if (self.position != 0 and c.ghostty_terminal_get(t.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &selection) == c.GHOSTTY_SUCCESS)
-                    start = try t.screenOffset(selection.start, try t.dimension(c.GHOSTTY_TERMINAL_DATA_COLS));
+                if (self.position != 0) {
+                    if (t.selectedPins()) |sel| start = try t.screenOffset(sel.start, try t.dimension(.cols));
+                }
+
                 try s.run(self, true, start);
             } else {
-                if (c.ghostty_search_run(self.handle) != c.GHOSTTY_SUCCESS or
-                    c.ghostty_search_get(self.handle, c.GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &self.total) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
-                var current: c.GhosttySelection = undefined;
-                var index: usize = 0;
+                self.runNative();
                 if (self.total == 0) {
                     self.position = 0;
                     try self.restore();
-                } else if (c.ghostty_search_get(self.handle, c.GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &current) == c.GHOSTTY_SUCCESS and
-                    c.ghostty_search_get(self.handle, c.GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &index) == c.GHOSTTY_SUCCESS)
-                {
-                    if (c.ghostty_terminal_set(t.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, &current) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
-                    self.position = index + 1;
-                } else return self.move(true);
+                } else if (!try self.selectNative()) return self.move(true);
             }
             self.searched_revision = t.output.revision;
         }
@@ -2931,23 +2851,31 @@ pub const Terminal = struct {
                 self.searched_revision = self.terminal.output.revision;
                 return;
             }
-            if (c.ghostty_search_run(self.handle) != c.GHOSTTY_SUCCESS or
-                c.ghostty_search_get(self.handle, c.GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &self.total) != c.GHOSTTY_SUCCESS)
-                return error.SearchFailed;
+            self.runNative();
             self.searched_revision = self.terminal.output.revision;
             if (self.total == 0) {
                 self.position = 0;
                 return self.restore();
             }
-            const result = if (older) c.ghostty_search_select_next(self.handle) else c.ghostty_search_select_prev(self.handle);
-            var selection: c.GhosttySelection = undefined;
-            var index: usize = 0;
-            if (result != c.GHOSTTY_SUCCESS or
-                c.ghostty_search_get(self.handle, c.GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &selection) != c.GHOSTTY_SUCCESS or
-                c.ghostty_search_get(self.handle, c.GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &index) != c.GHOSTTY_SUCCESS or
-                c.ghostty_terminal_set(self.terminal.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS)
-                return error.SearchFailed;
-            self.position = index + 1;
+            if (!try self.native.?.select(self.terminal.handle, if (older) .next else .prev, .if_needed) or !try self.selectNative()) return error.SearchFailed;
+        }
+        fn runNative(self: *Search) void {
+            self.total = 0;
+            const s = if (self.native) |*s| s else return;
+            s.feed(self.terminal.handle, true);
+            while (true) switch (s.status()) {
+                .complete => break,
+                .feed_required => s.feed(self.terminal.handle, true),
+                .running => _ = s.tick(),
+            };
+            if (s.activeScreenSearch()) |ss| self.total = ss.matchesLen();
+        }
+        fn selectNative(self: *Search) !bool {
+            const ss = self.native.?.activeScreenSearch() orelse return false;
+            const hit = (ss.selectedMatch() orelse return false).untracked();
+            try self.terminal.applyPins(.{ .start = hit.start, .end = hit.end });
+            self.position = ss.selected.?.idx + 1;
+            return true;
         }
 
         pub const Extent = enum { character, word, token, line };
@@ -2965,19 +2893,15 @@ pub const Terminal = struct {
                     const ref = t.screenRef(pos, cols) catch return null;
                     if (pos % cols == (if (back) cols - 1 else @as(u16, 0))) {
                         const previous = if (back) ref else try t.screenRef(pos - 1, cols);
-                        var row: c.GhosttyRow = undefined;
-                        var wrapped = false;
-                        if (c.ghostty_grid_ref_row(&previous, &row) != c.GHOSTTY_SUCCESS or
-                            c.ghostty_row_get(row, c.GHOSTTY_ROW_DATA_WRAP, &wrapped) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
+                        const wrapped = try rowWraps(previous);
+
                         if (!wrapped) {
                             if (remaining <= 1) return null;
                             remaining -= 1;
                         }
                     }
-                    var cell: c.GhosttyCell = undefined;
-                    var cp: u32 = 0;
-                    if (c.ghostty_grid_ref_cell(&ref, &cell) != c.GHOSTTY_SUCCESS or
-                        c.ghostty_cell_get(cell, c.GHOSTTY_CELL_DATA_CODEPOINT, &cp) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
+                    const cp = ref.rowAndCell().cell.codepoint();
+
                     if (cp != 0 and t.composedWidth(ref) != 0)
                         return try t.screenOffset(try t.refBoundary(ref, back), cols);
                     if (back and pos == 0) return null;
@@ -3002,9 +2926,10 @@ pub const Terminal = struct {
         pub fn extendQuery(self: *Search, a: std.mem.Allocator, back: bool, extent: Extent, breaks: []const u32, limit: usize, query: []const u8) !?[]u8 {
             if (self.position == 0) return null;
             const t = self.terminal;
-            var range: c.GhosttySelection = undefined;
-            if (c.ghostty_terminal_get(t.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &range) != c.GHOSTTY_SUCCESS or range.rectangle) return null;
-            const cols = try t.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+            var range = t.selectedPins() orelse return null;
+            if (range.rectangle) return null;
+
+            const cols = try t.dimension(.cols);
             const edge = try t.screenOffset(try t.refBoundary(if (back) range.start else range.end, back), cols);
             const end = try self.target(edge, cols, back, extent, breaks, limit) orelse return null;
             const original = range;
@@ -3037,8 +2962,8 @@ pub const Terminal = struct {
                 try self.updateAt(expanded, start);
                 if (self.smart != null) return expanded;
                 while (self.position < @min(previous, self.total)) {
-                    var selected: c.GhosttySelection = undefined;
-                    if (c.ghostty_terminal_get(t.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &selected) != c.GHOSTTY_SUCCESS) return error.SearchFailed;
+                    const selected = t.selectedPins() orelse return error.SearchFailed;
+
                     if (try t.screenOffset(selected.start, cols) <= start) break;
                     try self.move(true);
                 }
@@ -3057,51 +2982,29 @@ pub const Terminal = struct {
     };
 
     pub fn scroll(self: Terminal, action: Scroll) !void {
-        if (action == .bottom) {
-            var active = false;
-            if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &active) == c.GHOSTTY_SUCCESS and active)
-                return;
-        }
-        const request: c.GhosttyTerminalScrollViewport = switch (action) {
-            .top => .{ .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP },
-            .bottom => .{ .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM },
-            .prompts => |n| .{ .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT, .value = .{ .delta_prompt = n } },
-            .lines => |n| .{ .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, .value = .{ .delta = n } },
-            .page_up, .page_down => blk: {
-                const rows: i32 = try self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS);
-                break :blk .{ .tag = c.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, .value = .{ .delta = if (action == .page_up) -rows else rows } };
-            },
-        };
-        if (c.ghostty_terminal_scroll_viewport(self.handle, request) != c.GHOSTTY_SUCCESS)
-            return error.ScrollFailed;
+        const rows: i32 = self.handle.rows;
+        self.handle.scrollViewport(switch (action) {
+            .top => .top,
+            .bottom => .bottom,
+            .prompts => |n| .{ .delta_prompt = n },
+            .lines => |n| .{ .delta = n },
+            .page_up => .{ .delta = -rows },
+            .page_down => .{ .delta = rows },
+        });
     }
 
     pub fn insertionCell(self: Terminal) !Cell {
-        var cell: Cell = undefined;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_X, &cell.x) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cell.y) != c.GHOSTTY_SUCCESS)
-            return error.CursorUnavailable;
-        return cell;
+        const cur = self.handle.screens.active.cursor;
+        return .{ .x = cur.x, .y = cur.y };
     }
 
     pub fn cursor(self: Terminal) !?Cell {
-        var visible = false;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, &visible) != c.GHOSTTY_SUCCESS)
-            return error.CursorUnavailable;
-        if (!visible) return null;
-        const cell = try self.insertionCell();
-        var ref: c.GhosttyGridRef = undefined;
-        const active = c.GhosttyPoint{
-            .tag = c.GHOSTTY_POINT_TAG_ACTIVE,
-            .value = .{ .coordinate = .{ .x = cell.x, .y = cell.y } },
-        };
-        if (c.ghostty_terminal_grid_ref(self.handle, active, &ref) != c.GHOSTTY_SUCCESS)
-            return error.CursorUnavailable;
-        var pos: c.GhosttyPointCoordinate = undefined;
-        const status = c.ghostty_terminal_point_from_grid_ref(self.handle, &ref, c.GHOSTTY_POINT_TAG_VIEWPORT, &pos);
-        if (status == c.GHOSTTY_NO_VALUE) return null;
-        if (status != c.GHOSTTY_SUCCESS) return error.CursorUnavailable;
-        if (pos.y >= try self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS)) return null;
+        if (!self.handle.modes.get(.cursor_visible)) return null;
+        const cur = self.handle.screens.active.cursor;
+        const pin = self.pages().pin(.{ .active = .{ .x = cur.x, .y = cur.y } }) orelse return error.CursorUnavailable;
+        const pos = (self.pages().pointFromPin(.viewport, pin) orelse return null).viewport;
+
+        if (pos.y >= try self.dimension(.rows)) return null;
         return .{ .x = pos.x, .y = @intCast(pos.y) };
     }
     pub const Range = struct { start: Cell, end: Cell, rectangle: bool = false };
@@ -3113,24 +3016,70 @@ pub const Terminal = struct {
         selected: Range,
     };
 
-    fn dimension(self: Terminal, key: c.GhosttyTerminalData) !u16 {
-        var size: u16 = 0;
-        if (c.ghostty_terminal_get(self.handle, key, &size) != c.GHOSTTY_SUCCESS or size == 0)
-            return error.InvalidGeometry;
-        return size;
+    fn dimension(self: Terminal, key: enum { cols, rows }) !u16 {
+        return if (key == .cols) self.handle.cols else self.handle.rows;
+    }
+    fn pages(self: Terminal) *c.PageList {
+        return &self.handle.screens.active.pages;
+    }
+    const Anchor = struct {
+        t: *c.Terminal,
+        key: c.ScreenSet.Key,
+        generation: usize,
+        pin: *c.Pin,
+        fn track(term: Terminal, point: c.Point) !Anchor {
+            const key = term.handle.screens.active_key;
+            const pin = term.pages().pin(point) orelse return error.InvalidCell;
+            return .{ .t = term.handle, .key = key, .generation = term.handle.screens.generation(key), .pin = try term.pages().trackPin(pin) };
+        }
+        fn list(self: Anchor) ?*c.PageList {
+            if (self.t.screens.generation(self.key) != self.generation) return null;
+            return &(self.t.screens.get(self.key) orelse return null).pages;
+        }
+        fn release(opt: ?Anchor) void {
+            const a = opt orelse return;
+            const pl = a.list() orelse return;
+            pl.untrackPin(a.pin);
+        }
+        fn position(opt: ?Anchor) ?c.Coordinate {
+            const a = opt orelse return null;
+            const pl = a.list() orelse return null;
+            if (a.pin.garbage) return null;
+            return (pl.pointFromPin(.screen, a.pin.*) orelse return null).screen;
+        }
+    };
+    const SpanPins = struct {
+        start: c.Pin = undefined,
+        end: c.Pin = undefined,
+        rectangle: bool = false,
+        fn native(self: SpanPins) c.Selection {
+            return .init(self.start, self.end, self.rectangle);
+        }
+        fn from(sel: c.Selection) SpanPins {
+            return .{ .start = sel.start(), .end = sel.end(), .rectangle = sel.rectangle };
+        }
+    };
+    fn selectedPins(self: Terminal) ?SpanPins {
+        return SpanPins.from(self.handle.screens.active.selection orelse return null);
+    }
+    fn applyPins(self: Terminal, span: SpanPins) !void {
+        try self.handle.screens.active.select(span.native());
+    }
+    fn readPoints(pin: c.Pin, dest: []u32) usize {
+        const cell = pin.rowAndCell().cell;
+        if (!cell.hasText()) return 0;
+        const tail = pin.grapheme(cell) orelse &.{};
+        if (dest.len > tail.len) {
+            dest[0] = cell.codepoint();
+            for (tail, 1..) |cp, i| dest[i] = cp;
+        }
+        return 1 + tail.len;
     }
 
-    fn viewportRef(self: Terminal, cell: Cell) !c.GhosttyGridRef {
-        if (cell.x >= try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS) or
-            cell.y >= try self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS)) return error.InvalidCell;
-        var ref: c.GhosttyGridRef = undefined;
-        const point = c.GhosttyPoint{
-            .tag = c.GHOSTTY_POINT_TAG_VIEWPORT,
-            .value = .{ .coordinate = .{ .x = cell.x, .y = cell.y } },
-        };
-        if (c.ghostty_terminal_grid_ref(self.handle, point, &ref) != c.GHOSTTY_SUCCESS)
-            return error.InvalidCell;
-        return ref;
+    fn viewportRef(self: Terminal, cell: Cell) !c.Pin {
+        if (cell.x >= try self.dimension(.cols) or
+            cell.y >= try self.dimension(.rows)) return error.InvalidCell;
+        return self.pages().pin(.{ .viewport = .{ .x = cell.x, .y = cell.y } }) orelse error.InvalidCell;
     }
 
     pub fn wraps(self: Terminal, y: u16) !bool {
@@ -3142,15 +3091,11 @@ pub const Terminal = struct {
         // The grid can emit a linked spacer for the tail of a wide glyph.
         if (next.y == prev.y) return next.x > prev.x and next.x <= end;
         return next.x == 0 and next.y == @as(u32, prev.y) + 1 and
-            end == try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS) and try self.wraps(prev.y);
+            end == try self.dimension(.cols) and try self.wraps(prev.y);
     }
 
-    fn rowWraps(ref: c.GhosttyGridRef) !bool {
-        var row: c.GhosttyRow = undefined;
-        var wrapped = false;
-        if (c.ghostty_grid_ref_row(&ref, &row) != c.GHOSTTY_SUCCESS or c.ghostty_row_get(row, c.GHOSTTY_ROW_DATA_WRAP, &wrapped) != c.GHOSTTY_SUCCESS)
-            return error.InvalidCell;
-        return wrapped;
+    fn rowWraps(ref: c.Pin) !bool {
+        return ref.rowAndCell().row.wrap;
     }
 
     pub fn isWebLink(uri: []const u8) bool {
@@ -3160,73 +3105,27 @@ pub const Terminal = struct {
         return true;
     }
 
-    // The URI getter omits the OSC 8 id. VT export of a single cell retains
-    // it even after scrolling. Reuse the formatter for one frozen viewport.
-    pub const LinkIds = struct {
-        fmt: c.GhosttyFormatter = null,
-        small: [512]u8 = undefined,
-        overflow: std.ArrayList(u8) = .empty,
-
-        pub fn deinit(self: *LinkIds) void {
-            if (self.fmt != null) c.ghostty_formatter_free(self.fmt);
-            self.overflow.deinit(Output.alloc);
-        }
-
-        // Borrowed until the next read.
-        pub fn read(self: *LinkIds, term: Terminal, cell: Cell) !?[]const u8 {
-            const id = try self.readRef(term, try term.boundary(cell, true)) orelse return null;
-            return term.output.osc_colors.long.values.get(id) orelse id;
-        }
-
-        fn readRef(self: *LinkIds, term: Terminal, pos: c.GhosttyGridRef) !?[]const u8 {
-            if (self.fmt == null) {
-                const emit: c.GhosttyFormatterFormat = c.GHOSTTY_FORMATTER_FORMAT_VT;
-                const extras: u32 = 0;
-                const trim = false;
-                if (c.ghostty_formatter_terminal_new(null, &self.fmt, term.handle) != c.GHOSTTY_SUCCESS or
-                    c.ghostty_formatter_set(self.fmt, c.GHOSTTY_FORMATTER_OPT_EMIT, &emit) != c.GHOSTTY_SUCCESS or
-                    c.ghostty_formatter_set(self.fmt, c.GHOSTTY_FORMATTER_OPT_TRIM, &trim) != c.GHOSTTY_SUCCESS or
-                    c.ghostty_formatter_set(self.fmt, c.GHOSTTY_FORMATTER_OPT_EXTRAS, &extras) != c.GHOSTTY_SUCCESS)
-                    return error.FormatFailed;
-            }
-            const selection = c.GhosttySelection{ .start = pos, .end = pos, .rectangle = false };
-            if (c.ghostty_formatter_set(self.fmt, c.GHOSTTY_FORMATTER_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS)
-                return error.FormatFailed;
-            var len: usize = 0;
-            var buf: []u8 = if (self.overflow.items.len != 0) self.overflow.items else &self.small;
-            var status = c.ghostty_formatter_format_buf(self.fmt, buf.ptr, buf.len, &len);
-            if (status == c.GHOSTTY_OUT_OF_SPACE) {
-                try self.overflow.resize(Output.alloc, len);
-                buf = self.overflow.items;
-                status = c.ghostty_formatter_format_buf(self.fmt, buf.ptr, buf.len, &len);
-            }
-            if (status != c.GHOSTTY_SUCCESS) return error.FormatFailed;
-            const marker = "\x1b]8;id=";
-            const start = std.mem.indexOf(u8, buf[0..len], marker) orelse return null;
-            const rest = buf[start + marker.len .. len];
-            const end = std.mem.indexOfScalar(u8, rest, ';') orelse return null;
-            return if (end == 0) null else rest[0..end];
-        }
-    };
+    fn linkField(pin: c.Pin, id: bool) ?[]const u8 {
+        const page = pin.node.page();
+        const index = page.lookupHyperlink(pin.rowAndCell().cell) orelse return null;
+        const link = page.hyperlink_set.get(page.memory, index);
+        if (!id) return link.uri.slice(page.memory);
+        return switch (link.id) {
+            .explicit => |v| v.slice(page.memory),
+            .implicit => null,
+        };
+    }
+    // Borrowed from the current terminal state until the next mutation.
+    pub fn linkIdAt(self: Terminal, cell: Cell) !?[]const u8 {
+        const id = linkField(try self.boundary(cell, true), true) orelse return null;
+        return self.output.osc_colors.long.values.get(id) orelse id;
+    }
 
     pub fn explicitLinkAt(self: Terminal, a: std.mem.Allocator, cell: Cell) !?[]u8 {
         const ref = try self.boundary(cell, true);
-        var len: usize = 0;
-        const status = c.ghostty_grid_ref_hyperlink_uri(&ref, null, 0, &len);
-        if (status == c.GHOSTTY_OUT_OF_SPACE) {
-            const uri = try a.alloc(u8, len);
-            errdefer a.free(uri);
-            if (c.ghostty_grid_ref_hyperlink_uri(&ref, uri.ptr, uri.len, &len) != c.GHOSTTY_SUCCESS or len != uri.len or
-                !std.unicode.utf8ValidateSlice(uri) or std.mem.indexOfScalar(u8, uri, 0) != null) return error.InvalidLink;
-            if (self.output.osc_colors.long.values.get(uri)) |full| {
-                const result = try a.dupe(u8, full);
-                a.free(uri);
-                return result;
-            }
-            return uri;
-        }
-        if (status != c.GHOSTTY_SUCCESS) return error.InvalidCell;
-        return null;
+        const uri = linkField(ref, false) orelse return null;
+        if (!std.unicode.utf8ValidateSlice(uri) or std.mem.indexOfScalar(u8, uri, 0) != null) return error.InvalidLink;
+        return try a.dupe(u8, self.output.osc_colors.long.values.get(uri) orelse uri);
     }
 
     pub fn linkAt(self: Terminal, a: std.mem.Allocator, cell: Cell) !?[]u8 {
@@ -3311,8 +3210,8 @@ pub const Terminal = struct {
     };
 
     pub fn linkLine(self: Terminal, a: std.mem.Allocator, y: u16) !LinkLine {
-        const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
-        const rows = try self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS);
+        const cols = try self.dimension(.cols);
+        const rows = try self.dimension(.rows);
         if (y >= rows) return error.InvalidCell;
         var first = y;
         var last = y;
@@ -3329,17 +3228,11 @@ pub const Terminal = struct {
         for (0..count_cells) |i| {
             const pos = try self.viewportRef(.{ .x = @intCast(i % cols), .y = @intCast(first + i / cols) });
             if (i % cols == 0) {
-                var row: c.GhosttyRow = undefined;
-                if (c.ghostty_grid_ref_row(&pos, &row) != c.GHOSTTY_SUCCESS or
-                    c.ghostty_row_get(row, c.GHOSTTY_ROW_DATA_HYPERLINK, &has_links) != c.GHOSTTY_SUCCESS)
-                    return error.InvalidCell;
+                has_links = pos.rowAndCell().row.hyperlink;
             }
             if (has_links) {
-                var raw: c.GhosttyCell = undefined;
-                var linked = false;
-                if (c.ghostty_grid_ref_cell(&pos, &raw) != c.GHOSTTY_SUCCESS or
-                    c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_HAS_HYPERLINK, &linked) != c.GHOSTTY_SUCCESS)
-                    return error.InvalidCell;
+                const linked = pos.rowAndCell().cell.hyperlink;
+
                 if (linked) {
                     // Reject a plain URL crossing an explicit link, just as
                     // for a non-ASCII cell. Never launch a truncated prefix.
@@ -3350,11 +3243,11 @@ pub const Terminal = struct {
                 }
             }
             var cp: [64]u32 = undefined;
-            var count: usize = 0;
-            const result = c.ghostty_grid_ref_graphemes(&pos, &cp, if (offsets == null) 1 else cp.len, &count);
+            const count = readPoints(pos, &cp);
+
             if (offsets) |map| {
                 map[i] = line.items.len;
-                if (result == c.GHOSTTY_SUCCESS) if (self.composition(cp[0..count])) |sized| {
+                if (count <= cp.len) if (self.composition(cp[0..count])) |sized| {
                     if (sized.columns == 0 and tail > 0) {
                         map[i] = head;
                         tail -= 1;
@@ -3379,7 +3272,7 @@ pub const Terminal = struct {
                 tail = 0;
             }
             // Reject mixed tokens instead of opening a truncated ASCII prefix.
-            try line.append(a, if (result != c.GHOSTTY_SUCCESS or count > 1 or (count == 1 and cp[0] >= 127))
+            try line.append(a, if (count > 1 or (count == 1 and cp[0] >= 127))
                 127
             else if (count == 0 or cp[0] <= 32)
                 ' '
@@ -3403,22 +3296,22 @@ pub const Terminal = struct {
 
     pub fn hitTest(self: Terminal, x: u16, y: u16) !Cell {
         return .{
-            .x = @min(x, try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS) - 1),
-            .y = @min(y, try self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS) - 1),
+            .x = @min(x, try self.dimension(.cols) - 1),
+            .y = @min(y, try self.dimension(.rows) - 1),
         };
     }
 
-    fn boundary(self: Terminal, cell: Cell, first: bool) !c.GhosttyGridRef {
+    fn boundary(self: Terminal, cell: Cell, first: bool) !c.Pin {
         const ref = try self.viewportRef(cell);
         return self.refBoundary(ref, first);
     }
 
     // null is ordinary text, zero is a spacer, positive widths are heads.
-    fn composedWidth(self: Terminal, ref: c.GhosttyGridRef) ?u16 {
+    fn composedWidth(self: Terminal, ref: c.Pin) ?u16 {
         const marker = &(self.output.padding orelse return null).points;
         var points: [64]u32 = undefined;
-        var n: usize = 0;
-        if (c.ghostty_grid_ref_graphemes(&ref, &points, points.len, &n) != c.GHOSTTY_SUCCESS or
+        const n = readPoints(ref, &points);
+        if (n > points.len or
             !std.mem.startsWith(u32, points[0..n], marker)) return null;
         if (n == marker.len) return 0;
         const flags = points[marker.len];
@@ -3427,8 +3320,8 @@ pub const Terminal = struct {
         return @intCast(flags & 7);
     }
 
-    fn compositionEdge(self: Terminal, ref: c.GhosttyGridRef, first: bool, initial: u16) !c.GhosttyGridRef {
-        const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+    fn compositionEdge(self: Terminal, ref: c.Pin, first: bool, initial: u16) !c.Pin {
+        const cols = try self.dimension(.cols);
         const at = try self.screenOffset(ref, cols);
         const row = try self.rowAt(ref, cols);
         var head = at;
@@ -3450,15 +3343,12 @@ pub const Terminal = struct {
         return self.screenRef(end, cols);
     }
 
-    fn refBoundary(self: Terminal, ref: c.GhosttyGridRef, first: bool) !c.GhosttyGridRef {
+    fn refBoundary(self: Terminal, ref: c.Pin, first: bool) !c.Pin {
         if (self.composedWidth(ref)) |span| return self.compositionEdge(ref, first, span);
-        var raw: c.GhosttyCell = undefined;
-        var width: c.GhosttyCellWide = undefined;
-        if (c.ghostty_grid_ref_cell(&ref, &raw) != c.GHOSTTY_SUCCESS or
-            c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_WIDE, &width) != c.GHOSTTY_SUCCESS)
-            return error.InvalidCell;
-        if ((first and width == c.GHOSTTY_CELL_WIDE_SPACER_TAIL) or (!first and width == c.GHOSTTY_CELL_WIDE_WIDE)) {
-            const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+        const width = ref.rowAndCell().cell.wide;
+
+        if ((first and width == .spacer_tail) or (!first and width == .wide)) {
+            const cols = try self.dimension(.cols);
             const offset = try self.screenOffset(ref, cols);
             return self.screenRef(if (first) offset -| 1 else offset + 1, cols);
         }
@@ -3469,7 +3359,7 @@ pub const Terminal = struct {
         try self.selectRange(.{ .start = anchor, .end = tip });
     }
 
-    fn selectionFor(self: Terminal, range: Range) !c.GhosttySelection {
+    fn selectionFor(self: Terminal, range: Range) !SpanPins {
         const anchor = range.start;
         const tip = range.end;
         // Preserve column boundaries. Wide cells are resolved per row.
@@ -3488,22 +3378,22 @@ pub const Terminal = struct {
 
     pub fn selectRange(self: Terminal, range: Range) !void {
         const selection = try self.selectionFor(range);
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS)
-            return error.SelectionFailed;
+        try self.applyPins(selection);
     }
 
     pub const whitespace = [_]u32{ ' ', 9, 10, 11, 12, 13, 0x85, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 };
     pub const word_breaks = whitespace ++ [_]u32{ ',', '│', '`', '|', ':', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>' };
 
-    fn nearestWord(self: Terminal, start: Cell, end: Cell, breaks: []const u32) !?c.GhosttySelection {
+    fn nearestWord(self: Terminal, start: Cell, end: Cell, breaks: []const u32) !?SpanPins {
         return self.wordBetween(try self.boundary(start, true), try self.boundary(end, true), breaks);
     }
 
-    fn compositionAt(self: Terminal, ref: c.GhosttyGridRef, cp: u32) ?grid.Sized {
+    fn compositionAt(self: Terminal, ref: c.Pin, cp: u32) ?grid.Sized {
         if (cp != 0xa0 or self.output.padding == null) return null;
         var points: [64]u32 = undefined;
-        var n: usize = 0;
-        if (c.ghostty_grid_ref_graphemes(&ref, &points, points.len, &n) != c.GHOSTTY_SUCCESS) return null;
+        const n = readPoints(ref, &points);
+        if (n > points.len) return null;
+
         return self.composition(points[0..n]);
     }
 
@@ -3518,13 +3408,11 @@ pub const Terminal = struct {
         var last: ?u64 = null;
         while (true) {
             const ref = try t.screenRef(pos, cols);
-            var raw: c.GhosttyCell = undefined;
-            var cp: u32 = 0;
-            if (c.ghostty_grid_ref_cell(&ref, &raw) != c.GHOSTTY_SUCCESS or
-                c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_CODEPOINT, &cp) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
-            var width: c.GhosttyCellWide = undefined;
-            if (c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_WIDE, &width) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
-            var skip = width == c.GHOSTTY_CELL_WIDE_SPACER_HEAD or width == c.GHOSTTY_CELL_WIDE_SPACER_TAIL;
+            const raw = ref.rowAndCell().cell;
+            var cp: u32 = raw.codepoint();
+            const width = raw.wide;
+
+            var skip = width == .spacer_head or width == .spacer_tail;
             if (t.compositionAt(ref, cp)) |sized| {
                 var it = (std.unicode.Utf8View.init(sized.payload()) catch return error.InvalidCell).iterator();
                 if (it.nextCodepoint()) |first_cp| cp = first_cp else skip = true;
@@ -3547,8 +3435,8 @@ pub const Terminal = struct {
         return try t.screenOffset(try t.refBoundary(try t.screenRef(head, cols), false), cols);
     }
 
-    fn wordBetween(self: Terminal, start: c.GhosttyGridRef, end: c.GhosttyGridRef, breaks: []const u32) !?c.GhosttySelection {
-        const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+    fn wordBetween(self: Terminal, start: c.Pin, end: c.Pin, breaks: []const u32) !?SpanPins {
+        const cols = try self.dimension(.cols);
         const pos = try self.screenOffset(start, cols);
         const row = try self.rowAt(start, cols);
         if (try self.wordEdge(pos, cols, row, true, breaks, null)) |left| {
@@ -3558,18 +3446,11 @@ pub const Terminal = struct {
         }
         // A drag can land in unused cells. Keep Ghostty's nearest-word
         // fallback for that case.
-        const options = c.GhosttyTerminalSelectWordBetweenOptions{
-            .size = @sizeOf(c.GhosttyTerminalSelectWordBetweenOptions),
-            .start = start,
-            .end = end,
-            .boundary_codepoints = breaks.ptr,
-            .boundary_codepoints_len = breaks.len,
-        };
-        var selection: c.GhosttySelection = undefined;
-        const result = c.ghostty_terminal_select_word_between(self.handle, &options, &selection);
-        if (result == c.GHOSTTY_NO_VALUE) return null;
-        if (result != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
-        return selection;
+        var local: [128]u21 = undefined;
+        const boundaries = if (breaks.len <= local.len) local[0..breaks.len] else try Output.alloc.alloc(u21, breaks.len);
+        defer if (breaks.len > local.len) Output.alloc.free(boundaries);
+        for (breaks, boundaries) |cp, *v| v.* = std.math.cast(u21, cp) orelse return error.InvalidCell;
+        return SpanPins.from(self.handle.screens.active.selectWordBetween(start, end, boundaries) orelse return null);
     }
 
     pub fn selectWords(self: Terminal, anchor: Cell, tip: Cell, breaks: []const u32) !void {
@@ -3581,27 +3462,19 @@ pub const Terminal = struct {
             const tail = try self.nearestWord(last, first, breaks) orelse return self.clearSelection();
             selection.end = tail.end;
         }
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS)
-            return error.SelectionFailed;
+        try self.applyPins(selection);
     }
 
     // Screen offsets include history. Recompute references on every gesture
-    // update because a write or resize can invalidate a GhosttyGridRef.
-    fn screenOffset(self: Terminal, ref: c.GhosttyGridRef, cols: u16) !u64 {
-        var point: c.GhosttyPointCoordinate = undefined;
-        if (c.ghostty_terminal_point_from_grid_ref(self.handle, &ref, c.GHOSTTY_POINT_TAG_SCREEN, &point) != c.GHOSTTY_SUCCESS)
-            return error.InvalidCell;
+    // update because a write or resize can invalidate an untracked pin.
+    fn screenOffset(self: Terminal, ref: c.Pin, cols: u16) !u64 {
+        const point = (self.pages().pointFromPin(.screen, ref) orelse return error.InvalidCell).screen;
+
         return @as(u64, point.y) * cols + point.x;
     }
 
-    fn screenRef(self: Terminal, offset: u64, cols: u16) !c.GhosttyGridRef {
-        const point = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_SCREEN, .value = .{ .coordinate = .{
-            .x = @intCast(offset % cols),
-            .y = std.math.cast(u32, offset / cols) orelse return error.InvalidCell,
-        } } };
-        var ref: c.GhosttyGridRef = undefined;
-        if (c.ghostty_terminal_grid_ref(self.handle, point, &ref) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
-        return ref;
+    fn screenRef(self: Terminal, offset: u64, cols: u16) !c.Pin {
+        return self.pages().pin(.{ .screen = .{ .x = @intCast(offset % cols), .y = std.math.cast(u32, offset / cols) orelse return error.InvalidCell } }) orelse error.InvalidCell;
     }
 
     const Span = struct { first: u64, last: u64 };
@@ -3610,19 +3483,11 @@ pub const Terminal = struct {
         return self.rowAt(try self.viewportRef(cell), cols);
     }
 
-    fn rowAt(self: Terminal, ref: c.GhosttyGridRef, cols: u16) !Span {
-        const options = c.GhosttyTerminalSelectLineOptions{
-            .size = @sizeOf(c.GhosttyTerminalSelectLineOptions),
-            .ref = ref,
-            .whitespace = &whitespace,
-            .whitespace_len = 0,
-            .semantic_prompt_boundary = false,
-        };
-        var selection: c.GhosttySelection = undefined;
-        const status = c.ghostty_terminal_select_line(self.handle, &options, &selection);
-        if (status != c.GHOSTTY_SUCCESS and status != c.GHOSTTY_NO_VALUE) return error.SelectionFailed;
-        const start = try self.screenOffset(if (status == c.GHOSTTY_SUCCESS) selection.start else ref, cols);
-        const end = try self.screenOffset(if (status == c.GHOSTTY_SUCCESS) selection.end else ref, cols);
+    fn rowAt(self: Terminal, ref: c.Pin, cols: u16) !Span {
+        const sel = self.handle.screens.active.selectLine(.{ .pin = ref, .whitespace = &.{}, .semantic_prompt_boundary = false });
+        const start = try self.screenOffset(if (sel) |s| s.start() else ref, cols);
+        const end = try self.screenOffset(if (sel) |s| s.end() else ref, cols);
+
         return .{ .first = start - start % cols, .last = end - end % cols + cols - 1 };
     }
 
@@ -3633,11 +3498,8 @@ pub const Terminal = struct {
         while (pos <= row.last) : (pos += 1) {
             if (pos > at and open[0] == null and open[1] == null) break;
             const ref = try self.screenRef(pos, cols);
-            var raw: c.GhosttyCell = undefined;
-            var cp: u32 = 0;
-            if (c.ghostty_grid_ref_cell(&ref, &raw) != c.GHOSTTY_SUCCESS or
-                c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_CODEPOINT, &cp) != c.GHOSTTY_SUCCESS)
-                return error.InvalidCell;
+            var cp: u32 = ref.rowAndCell().cell.codepoint();
+
             if (self.compositionAt(ref, cp)) |sized| {
                 // A multi-character composition is indivisible. Treat it as
                 // a delimiter only when the entire payload is one quote.
@@ -3663,7 +3525,7 @@ pub const Terminal = struct {
     }
 
     pub fn selectRows(self: Terminal, anchor: Cell, tip: Cell, quote: bool, breaks: []const u32) !bool {
-        const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+        const cols = try self.dimension(.cols);
         var span = try self.logicalRow(anchor, cols);
         const at = try self.screenOffset(try self.boundary(anchor, true), cols);
         const target = try self.screenOffset(try self.boundary(tip, true), cols);
@@ -3684,13 +3546,13 @@ pub const Terminal = struct {
                 span.last = @max(span.last, tail.last);
             }
         }
-        const selection = c.GhosttySelection{
+        const selection = SpanPins{
             .start = try self.screenRef(span.first, cols),
             .end = try self.screenRef(span.last, cols),
             .rectangle = false,
         };
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS)
-            return error.SelectionFailed;
+        try self.applyPins(selection);
+
         return inner != null;
     }
 
@@ -3703,17 +3565,16 @@ pub const Terminal = struct {
     }
 
     pub fn endExtension(self: Terminal) void {
-        if (self.output.pivot != null) c.ghostty_tracked_grid_ref_free(self.output.pivot);
+        if (self.output.pivot != null) Anchor.release(self.output.pivot);
         self.output.pivot = null;
     }
 
     pub fn beginExtension(self: Terminal, tip: Cell, unit: Unit, force_cell: bool) !?Unit {
         self.endExtension();
-        var current: c.GhosttySelection = undefined;
-        const status = c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &current);
-        if (status == c.GHOSTTY_NO_VALUE or (status == c.GHOSTTY_SUCCESS and current.rectangle and force_cell)) return null;
-        if (status != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
-        const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+        const current = self.selectedPins() orelse return null;
+        if (current.rectangle and force_cell) return null;
+
+        const cols = try self.dimension(.cols);
         const a = try self.screenOffset(current.start, cols);
         const b = try self.screenOffset(current.end, cols);
         const target = try self.screenOffset(try self.viewportRef(tip), cols);
@@ -3727,33 +3588,29 @@ pub const Terminal = struct {
 
     pub fn trackAnchor(self: Terminal, anchor: Cell) !void {
         self.endExtension();
-        const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+        const cols = try self.dimension(.cols);
         try self.trackPivot(try self.screenOffset(try self.viewportRef(anchor), cols), cols);
     }
 
     pub fn canScroll(self: Terminal, up: bool) bool {
-        var bar: c.GhosttyTerminalScrollbar = undefined;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar) != c.GHOSTTY_SUCCESS) return false;
+        const bar = self.pages().scrollbar();
+
         return if (up) bar.offset > 0 else bar.offset < bar.total -| bar.len;
     }
 
     fn trackPivot(self: Terminal, pivot: u64, cols: u16) !void {
-        const point = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_SCREEN, .value = .{ .coordinate = .{
-            .x = @intCast(pivot % cols),
-            .y = @intCast(pivot / cols),
-        } } };
-        if (c.ghostty_terminal_grid_ref_track(self.handle, point, &self.output.pivot) != c.GHOSTTY_SUCCESS)
-            return error.SelectionFailed;
+        self.output.pivot = try Anchor.track(self, .{ .screen = .{ .x = @intCast(pivot % cols), .y = @intCast(pivot / cols) } });
     }
 
     pub fn extendSelection(self: Terminal, tip: Cell, unit: Unit, breaks: []const u32) !void {
-        var pivot: c.GhosttyGridRef = undefined;
-        if (self.output.pivot == null or c.ghostty_tracked_grid_ref_snapshot(self.output.pivot, &pivot) != c.GHOSTTY_SUCCESS)
-            return error.SelectionFailed;
-        const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+        const anchor = self.output.pivot orelse return error.SelectionFailed;
+        if (anchor.list() != self.pages() or anchor.pin.garbage) return error.SelectionFailed;
+        const pivot = anchor.pin.*;
+
+        const cols = try self.dimension(.cols);
         const a = try self.screenOffset(pivot, cols);
         const b = try self.screenOffset(try self.viewportRef(tip), cols);
-        var selection = c.GhosttySelection{ .rectangle = unit == .block };
+        var selection = SpanPins{ .rectangle = unit == .block };
         switch (unit) {
             .block => {
                 selection.start = try self.screenRef(@min(a / cols, b / cols) * cols + @min(a % cols, b % cols), cols);
@@ -3781,8 +3638,7 @@ pub const Terminal = struct {
                 selection.end = if (a > b) try self.refBoundary(pivot, false) else try self.boundary(tip, false);
             },
         }
-        if (c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, &selection) != c.GHOSTTY_SUCCESS)
-            return error.SelectionFailed;
+        try self.applyPins(selection);
     }
 
     pub fn screenGeneration(self: Terminal) u64 {
@@ -3790,7 +3646,7 @@ pub const Terminal = struct {
     }
 
     pub fn clearSelection(self: Terminal) void {
-        _ = c.ghostty_terminal_set(self.handle, c.GHOSTTY_TERMINAL_OPT_SELECTION, null);
+        self.handle.screens.active.clearSelection();
     }
 
     pub fn takeTitleChange(self: Terminal) bool {
@@ -3801,8 +3657,8 @@ pub const Terminal = struct {
 
     // Copy before the next VT write invalidates the borrowed string.
     pub fn reportedDirectory(self: Terminal, a: std.mem.Allocator) !?[]u8 {
-        var value: c.GhosttyString = undefined;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_PWD, &value) != c.GHOSTTY_SUCCESS) return error.DirectoryUnavailable;
+        const value = self.handle.getPwd() orelse return null;
+
         if (value.len == 0) return null;
         return try a.dupe(u8, value.ptr[0..value.len]);
     }
@@ -3810,21 +3666,21 @@ pub const Terminal = struct {
     pub const Pointer = enum { arrow, text, hand, help, progress, wait, cross, move, forbidden, horizontal, vertical, nwse, nesw };
 
     pub fn pointerShape(self: Terminal) Pointer {
-        var shape: c.GhosttyMouseShape = undefined;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_MOUSE_SHAPE, &shape) != c.GHOSTTY_SUCCESS) return .text;
+        const shape = self.handle.mouse_shape;
+
         return switch (shape) {
-            c.GHOSTTY_MOUSE_SHAPE_TEXT, c.GHOSTTY_MOUSE_SHAPE_VERTICAL_TEXT => .text,
-            c.GHOSTTY_MOUSE_SHAPE_POINTER, c.GHOSTTY_MOUSE_SHAPE_GRAB, c.GHOSTTY_MOUSE_SHAPE_GRABBING => .hand,
-            c.GHOSTTY_MOUSE_SHAPE_HELP => .help,
-            c.GHOSTTY_MOUSE_SHAPE_PROGRESS => .progress,
-            c.GHOSTTY_MOUSE_SHAPE_WAIT => .wait,
-            c.GHOSTTY_MOUSE_SHAPE_CELL, c.GHOSTTY_MOUSE_SHAPE_CROSSHAIR => .cross,
-            c.GHOSTTY_MOUSE_SHAPE_MOVE, c.GHOSTTY_MOUSE_SHAPE_ALL_SCROLL => .move,
-            c.GHOSTTY_MOUSE_SHAPE_NO_DROP, c.GHOSTTY_MOUSE_SHAPE_NOT_ALLOWED => .forbidden,
-            c.GHOSTTY_MOUSE_SHAPE_COL_RESIZE, c.GHOSTTY_MOUSE_SHAPE_EW_RESIZE, c.GHOSTTY_MOUSE_SHAPE_E_RESIZE, c.GHOSTTY_MOUSE_SHAPE_W_RESIZE => .horizontal,
-            c.GHOSTTY_MOUSE_SHAPE_ROW_RESIZE, c.GHOSTTY_MOUSE_SHAPE_NS_RESIZE, c.GHOSTTY_MOUSE_SHAPE_N_RESIZE, c.GHOSTTY_MOUSE_SHAPE_S_RESIZE => .vertical,
-            c.GHOSTTY_MOUSE_SHAPE_NWSE_RESIZE, c.GHOSTTY_MOUSE_SHAPE_NW_RESIZE, c.GHOSTTY_MOUSE_SHAPE_SE_RESIZE => .nwse,
-            c.GHOSTTY_MOUSE_SHAPE_NESW_RESIZE, c.GHOSTTY_MOUSE_SHAPE_NE_RESIZE, c.GHOSTTY_MOUSE_SHAPE_SW_RESIZE => .nesw,
+            .text, .vertical_text => .text,
+            .pointer, .grab, .grabbing => .hand,
+            .help => .help,
+            .progress => .progress,
+            .wait => .wait,
+            .cell, .crosshair => .cross,
+            .move, .all_scroll => .move,
+            .no_drop, .not_allowed => .forbidden,
+            .col_resize, .ew_resize, .e_resize, .w_resize => .horizontal,
+            .row_resize, .ns_resize, .n_resize, .s_resize => .vertical,
+            .nwse_resize, .nw_resize, .se_resize => .nwse,
+            .nesw_resize, .ne_resize, .sw_resize => .nesw,
             else => .arrow,
         };
     }
@@ -3841,8 +3697,8 @@ pub const Terminal = struct {
     // Copy borrowed VT strings while the caller holds the terminal lock.
     pub fn sessionInfo(self: Terminal, arena: std.mem.Allocator) !SessionInfo {
         return .{
-            .cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS),
-            .rows = try self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS),
+            .cols = try self.dimension(.cols),
+            .rows = try self.dimension(.rows),
             .alternate = try self.isAlternate(),
             .visible = self.output.visible,
             .title = if (try self.titleBytes()) |bytes| try arena.dupe(u8, bytes) else null,
@@ -3851,9 +3707,8 @@ pub const Terminal = struct {
     }
 
     fn titleBytes(self: Terminal) !?[]const u8 {
-        var value: c.GhosttyString = undefined;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_TITLE, &value) != c.GHOSTTY_SUCCESS)
-            return error.TitleUnavailable;
+        const value = self.handle.getTitle() orelse return null;
+
         if (value.len == 0) return null;
         const bytes = value.ptr[0..value.len];
         if (!std.unicode.utf8ValidateSlice(bytes)) return null;
@@ -3981,7 +3836,7 @@ pub const Terminal = struct {
             return stream.buffered();
         }
 
-        fn copy(dest: []u16, value: c.GhosttyString) bool {
+        fn copy(dest: []u16, value: []const u8) bool {
             if (value.len == 0) return true;
             const bytes = value.ptr[0..value.len];
             var it = (std.unicode.Utf8View.init(bytes) catch return false).iterator();
@@ -4100,7 +3955,7 @@ pub const Terminal = struct {
             self.collecting = false;
         }
 
-        fn consume(self: *KittyNotification, chunk: []const u8, end: ?c.GhosttyTerminalStringEnd, alerts: *Alerts) !void {
+        fn consume(self: *KittyNotification, chunk: []const u8, end: ?c.StreamBoundary.EndReason, alerts: *Alerts) !void {
             var n: usize = 0;
             while (n < chunk.len) : (n += 1) {
                 const byte = chunk[n];
@@ -4125,8 +3980,8 @@ pub const Terminal = struct {
             const terminator = end orelse return;
             const kitty = self.protocol == .kitty and self.matched == "99;".len;
             switch (terminator) {
-                c.GHOSTTY_TERMINAL_STRING_END_BEL, c.GHOSTTY_TERMINAL_STRING_END_ST_ESC, c.GHOSTTY_TERMINAL_STRING_END_ST_C1 => {
-                    if (kitty) try self.finish(alerts, terminator == c.GHOSTTY_TERMINAL_STRING_END_BEL) else self.simpleNotification(alerts);
+                .bel, .st_esc, .st_c1 => {
+                    if (kitty) try self.finish(alerts, terminator == .bel) else self.simpleNotification(alerts);
                 },
                 else => if (kitty) self.clear(),
             }
@@ -4140,8 +3995,8 @@ pub const Terminal = struct {
             if (self.protocol == .growl and fields.index != null and std.mem.trim(u8, heading, "0123456789").len == 0) return;
             const body = fields.rest();
             var message = Notification{};
-            if (!Notification.copy(&message.title, .{ .ptr = heading.ptr, .len = heading.len }) or
-                !Notification.copy(&message.body, .{ .ptr = body.ptr, .len = body.len })) return;
+            if (!Notification.copy(&message.title, heading) or
+                !Notification.copy(&message.body, body)) return;
             alerts.pushNotification(message);
         }
 
@@ -4269,8 +4124,8 @@ pub const Terminal = struct {
             const sound_name = std.mem.sliceTo(&message.metadata.soundName, 0);
             message.silent = sound_name.len == 0 or std.mem.eql(u8, sound_name, "silent");
             @memcpy(message.id[0..id.len], id);
-            if (!Notification.copy(&message.title, .{ .ptr = self.title.items.ptr, .len = self.title.items.len }) or
-                !Notification.copy(&message.body, .{ .ptr = self.body.items.ptr, .len = self.body.items.len })) return;
+            if (!Notification.copy(&message.title, self.title.items) or
+                !Notification.copy(&message.body, self.body.items)) return;
             if (message.title[0] != 0 or message.body[0] != 0) alerts.pushNotification(message);
         }
     };
@@ -4293,16 +4148,10 @@ pub const Terminal = struct {
                     .selection = .{ colors.current(0), colors.current(1) },
                     .alpha = colors.background_alpha orelse colors.default_alpha,
                 };
-                if (c.ghostty_terminal_get(term.handle, c.GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, &saved.palette) != c.GHOSTTY_SUCCESS) return null;
-                const keys = [_]c.GhosttyTerminalData{ c.GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND, c.GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND, c.GHOSTTY_TERMINAL_DATA_COLOR_CURSOR };
-                for (keys, &saved.dynamic) |key, *slot| {
-                    var rgb: grid.Rgb = undefined;
-                    switch (c.ghostty_terminal_get(term.handle, key, &rgb)) {
-                        c.GHOSTTY_SUCCESS => slot.* = rgb,
-                        c.GHOSTTY_NO_VALUE => {},
-                        else => return null,
-                    }
-                }
+                const colorset = &term.handle.colors;
+                saved.palette = colorset.palette.current;
+                saved.dynamic = .{ colorset.foreground.get(), colorset.background.get(), colorset.cursor.get() };
+
                 return saved;
             }
 
@@ -4311,19 +4160,19 @@ pub const Terminal = struct {
                 // Restore through OSC overrides so later resets still pick up
                 // the active configuration, including changes made after push.
                 const reset = "\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07";
-                c.ghostty_terminal_vt_write(term.handle, reset.ptr, reset.len);
+                term.output.engine.stream.nextSlice(reset);
                 var buf: [32]u8 = undefined;
                 for (saved.palette, defaults, 0..) |rgb, base, i| {
                     if (std.meta.eql(rgb, base)) continue;
                     const bytes = std.fmt.bufPrint(&buf, "\x1b]4;{d};#{x:0>2}{x:0>2}{x:0>2}\x07", .{ i, rgb.r, rgb.g, rgb.b }) catch unreachable;
-                    c.ghostty_terminal_vt_write(term.handle, bytes.ptr, bytes.len);
+                    term.output.engine.stream.nextSlice(bytes);
                 }
                 const base = capture(term) orelse return;
                 for (saved.dynamic, base.dynamic, 10..) |value, original, code| {
                     const rgb = value orelse continue;
                     if (std.meta.eql(value, original)) continue;
                     const bytes = std.fmt.bufPrint(&buf, "\x1b]{d};#{x:0>2}{x:0>2}{x:0>2}\x07", .{ code, rgb.r, rgb.g, rgb.b }) catch unreachable;
-                    c.ghostty_terminal_vt_write(term.handle, bytes.ptr, bytes.len);
+                    term.output.engine.stream.nextSlice(bytes);
                 }
                 const colors = &term.output.osc_colors;
                 for (saved.selection, colors.defaults, &colors.overrides) |rgb, original, *slot|
@@ -4389,7 +4238,7 @@ pub const Terminal = struct {
             var key: [3]u8 = undefined;
             if (external) {
                 const id = grid.Compositions.intern(&term.output.compositions, payload) catch
-                    return c.ghostty_terminal_vt_write(term.handle, payload.ptr, payload.len);
+                    return term.output.engine.stream.nextSlice(payload);
                 std.mem.writeInt(u16, key[0..2], id, .little);
                 key[2] = @intCast(width);
             }
@@ -4401,9 +4250,9 @@ pub const Terminal = struct {
                 used += std.unicode.utf8Encode(0xe0100 + @as(u21, b & 15), raw[used..]) catch unreachable;
             }
             used += std.unicode.utf8Encode(0xe0110, raw[used..]) catch unreachable;
-            if (!ensure(term)) return c.ghostty_terminal_vt_write(term.handle, payload.ptr, payload.len);
+            if (!ensure(term)) return term.output.engine.stream.nextSlice(payload);
             Padding.write(term, 1);
-            c.ghostty_terminal_vt_write(term.handle, &raw, used);
+            term.output.engine.stream.nextSlice(raw[0..used]);
             Padding.write(term, width - 1);
         }
 
@@ -4428,7 +4277,7 @@ pub const Terminal = struct {
             if (count == 0) return;
             if (!ensure(term)) return;
             const bytes = &term.output.padding.?.bytes;
-            for (0..count) |_| c.ghostty_terminal_vt_write(term.handle, bytes, bytes.len);
+            for (0..count) |_| term.output.engine.stream.nextSlice(bytes);
         }
     };
 
@@ -4545,11 +4394,11 @@ pub const Terminal = struct {
                 if (n <= 7) width = n;
             }
             // Finish ST while printing, then restore the parser's pending ESC.
-            if (pending_escape) c.ghostty_terminal_vt_write(term.handle, "\\", 1);
-            defer if (pending_escape) c.ghostty_terminal_vt_write(term.handle, "\x1b", 1);
+            if (pending_escape) term.output.engine.stream.nextSlice("\\");
+            defer if (pending_escape) term.output.engine.stream.nextSlice("\x1b");
             if (width != 0) return printSized(term, payload, width);
             const method = term.output.width_state.method;
-            if (method == .@"double-width") return c.ghostty_terminal_vt_write(term.handle, payload.ptr, payload.len);
+            if (method == .@"double-width") return term.output.engine.stream.nextSlice(payload);
             var local = WidthState{ .method = method };
             it = view.iterator();
             while (it.nextCodepointSlice()) |bytes| {
@@ -4559,11 +4408,11 @@ pub const Terminal = struct {
         }
 
         fn printSized(term: Terminal, payload: []const u8, requested: u16) void {
-            const cols = term.dimension(c.GHOSTTY_TERMINAL_DATA_COLS) catch return;
+            const cols = term.dimension(.cols) catch return;
             const start = term.insertionCell() catch return;
             const auto = term.privateMode(7) catch return;
-            var wrap = false;
-            if (c.ghostty_terminal_get(term.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &wrap) != c.GHOSTTY_SUCCESS) return;
+            const wrap = term.handle.screens.active.cursor.pending_wrap;
+
             const width = @min(requested, cols);
             const available = cols -| start.x;
             // Let the VT perform the soft wrap so scroll regions and history
@@ -4602,7 +4451,7 @@ pub const Terminal = struct {
             self.link_len = (try std.fmt.bufPrint(&self.link, "8;{s}{s};{s}", .{ if (key.len == 0) "" else "id=", key, uri })).len;
         }
 
-        fn consume(self: *OscColors, chunk: []const u8, end: ?c.GhosttyTerminalStringEnd, term: Terminal) void {
+        fn consume(self: *OscColors, chunk: []const u8, end: ?c.StreamBoundary.EndReason, term: Terminal) void {
             // OSC 555 ignores its payload. Keep only the dispatch prefix,
             // even for long split packets or unrelated OSC 52 data.
             const first = if (self.used != 0) self.packet[0] else if (chunk.len != 0) chunk[0] else 0;
@@ -4625,8 +4474,8 @@ pub const Terminal = struct {
             defer self.extended.clearAndFree(Output.alloc);
             self.collecting = false;
             const suffix: []const u8 = switch (stop) {
-                c.GHOSTTY_TERMINAL_STRING_END_BEL => "\x07",
-                c.GHOSTTY_TERMINAL_STRING_END_ST_ESC, c.GHOSTTY_TERMINAL_STRING_END_ST_C1 => "\x1b\\",
+                .bel => "\x07",
+                .st_esc, .st_c1 => "\x1b\\",
                 else => return,
             };
             // Only a completed OSC 8 can invalidate the saved hyperlink pen.
@@ -4640,8 +4489,8 @@ pub const Terminal = struct {
                 };
                 const body = if (self.link_len == 0) "8;;" else self.link[0..self.link_len];
                 var buf: [4100]u8 = undefined;
-                const command = std.fmt.bufPrint(&buf, "\x1b]{s}\x07{s}", .{ body, if (stop == c.GHOSTTY_TERMINAL_STRING_END_ST_ESC) "\x1b" else "" }) catch unreachable;
-                c.ghostty_terminal_vt_write(term.handle, command.ptr, command.len);
+                const command = std.fmt.bufPrint(&buf, "\x1b]{s}\x07{s}", .{ body, if (stop == .st_esc) "\x1b" else "" }) catch unreachable;
+                term.output.engine.stream.nextSlice(command);
                 return;
             }
             if (self.overflow) return;
@@ -4656,7 +4505,7 @@ pub const Terminal = struct {
             }
             if (std.mem.eql(u8, code, "66")) {
                 const params = fields.next() orelse return;
-                return sizedText(term, params, fields.rest(), stop == c.GHOSTTY_TERMINAL_STRING_END_ST_ESC);
+                return sizedText(term, params, fields.rest(), stop == .st_esc);
             }
             if (std.mem.eql(u8, code, "176")) {
                 const id = fields.rest();
@@ -4682,8 +4531,8 @@ pub const Terminal = struct {
                     // ESC of a split ST just as for the Sixel cursor adjustment.
                     var buf: [24]u8 = undefined;
                     const rgb = color.rgb;
-                    const command = std.fmt.bufPrint(&buf, "\x1b]11;#{x:0>2}{x:0>2}{x:0>2}\x07{s}", .{ rgb.r, rgb.g, rgb.b, if (stop == c.GHOSTTY_TERMINAL_STRING_END_ST_ESC) @as([]const u8, "\x1b") else "" }) catch unreachable;
-                    c.ghostty_terminal_vt_write(term.handle, command.ptr, command.len);
+                    const command = std.fmt.bufPrint(&buf, "\x1b]11;#{x:0>2}{x:0>2}{x:0>2}\x07{s}", .{ rgb.r, rgb.g, rgb.b, if (stop == .st_esc) @as([]const u8, "\x1b") else "" }) catch unreachable;
+                    term.output.engine.stream.nextSlice(command);
                 }
                 return;
             }
@@ -4837,22 +4686,22 @@ pub const Terminal = struct {
             return self.bytes[item.start..][0..item.len];
         }
 
-        fn push(self: *ShellEvents, info: *const c.GhosttyTerminalSemanticPrompt) void {
+        fn push(self: *ShellEvents, info: *const c.SemanticPrompt) void {
             if (self.count == self.items.len) return;
             const kind: Kind = switch (info.kind) {
-                c.GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => .promptStart,
-                c.GHOSTTY_SEMANTIC_PROMPT_INPUT_START => .inputStart,
-                c.GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START => .commandStart,
-                c.GHOSTTY_SEMANTIC_PROMPT_COMMAND_END => .commandEnd,
+                .prompt_start => .promptStart,
+                .input_start => .inputStart,
+                .output_start => .commandStart,
+                .command_end => .commandEnd,
                 else => return,
             };
             const item = &self.items[self.count];
             self.count += 1;
             item.* = .{ .kind = kind };
-            if (kind == .commandEnd and info.has_exit_code) item.exit_code = info.exit_code;
+            if (kind == .commandEnd) item.exit_code = info.exit_code;
             const payload = switch (kind) {
                 .commandStart => info.command,
-                .commandEnd => info.@"error",
+                .commandEnd => info.err,
                 else => return,
             };
             if (payload.len == 0 or payload.len > self.bytes.len - self.used) return;
@@ -4968,7 +4817,7 @@ pub const Terminal = struct {
             self.* = .{};
         }
 
-        fn consume(self: *MultiClipboard, chunk: []const u8, end: ?c.GhosttyTerminalStringEnd, out: *Output) void {
+        fn consume(self: *MultiClipboard, chunk: []const u8, end: ?c.StreamBoundary.EndReason, out: *Output) void {
             const prefix = "52;";
             var i: usize = 0;
             while (!self.payload and i < chunk.len) : (i += 1) {
@@ -4993,8 +4842,8 @@ pub const Terminal = struct {
             self.data.appendSlice(Output.alloc, chunk[i..]) catch return self.reset();
             const terminator = end orelse return;
             defer self.reset();
-            if (!self.payload or (terminator != c.GHOSTTY_TERMINAL_STRING_END_BEL and terminator != c.GHOSTTY_TERMINAL_STRING_END_ST_ESC and terminator != c.GHOSTTY_TERMINAL_STRING_END_ST_C1)) return;
-            var request = ClipboardRequest{ .target = self.first.?, .alternate = self.second, .bel = terminator == c.GHOSTTY_TERMINAL_STRING_END_BEL };
+            if (!self.payload or (terminator != .bel and terminator != .st_esc and terminator != .st_c1)) return;
+            var request = ClipboardRequest{ .target = self.first.?, .alternate = self.second, .bel = terminator == .bel };
             const raw = self.data.items;
             if (std.mem.eql(u8, raw, "?")) {
                 if (out.policy != .enabled and out.policy != .@"paste-enabled") return;
@@ -5022,12 +4871,12 @@ pub const Terminal = struct {
             for (self.items[0..self.count]) |request| request.deinit();
             self.* = .{};
         }
-        fn push(self: *ClipboardQueue, location: c.GhosttyClipboardLocation, content: ?[]const u8) void {
+        fn push(self: *ClipboardQueue, location: c.clipboard.Location, content: ?[]const u8) void {
             if (self.count == self.items.len) return;
             var request = ClipboardRequest{ .target = switch (location) {
-                c.GHOSTTY_CLIPBOARD_LOCATION_STANDARD => 'c',
-                c.GHOSTTY_CLIPBOARD_LOCATION_PRIMARY => 'p',
-                c.GHOSTTY_CLIPBOARD_LOCATION_SELECTION => 's',
+                .standard => 'c',
+                .primary => 'p',
+                .selection => 's',
                 else => return,
             } };
             if (content) |bytes_in| {
@@ -5105,7 +4954,8 @@ pub const Terminal = struct {
         window_query: bool = false,
         revision: u64 = 0,
         screen_generation: u64 = 0,
-        geometry: c.GhosttySizeReportSize,
+        engine: *Engine,
+        geometry: c.size_report.Size,
         tabs: Tabs = .{},
         render_deadline: ?u64 = null,
         observer: Observer = .{},
@@ -5140,15 +4990,15 @@ pub const Terminal = struct {
         titles: [128][]u8 = undefined,
         title_depth: usize = 0,
         commands: [2]CommandOutput = .{ .{}, .{} },
-        pivot: c.GhosttyTrackedGridRef = null,
+        pivot: ?Anchor = null,
 
         const CommandOutput = struct {
-            start: c.GhosttyTrackedGridRef = null,
+            start: ?Anchor = null,
             after_cell: bool = false,
             last: ?[]u8 = null,
 
             fn clear(self: *CommandOutput) void {
-                if (self.start != null) c.ghostty_tracked_grid_ref_free(self.start);
+                if (self.start != null) Anchor.release(self.start);
                 if (self.last) |bytes| Output.alloc.free(bytes);
                 self.* = .{};
             }
@@ -5156,10 +5006,13 @@ pub const Terminal = struct {
 
         const alloc = std.heap.page_allocator;
 
-        fn size(_: c.GhosttyTerminal, data: ?*anyopaque, out: *c.GhosttySizeReportSize) callconv(.c) bool {
-            const self: *Output = @ptrCast(@alignCast(data.?));
-            out.* = self.geometry;
-            return true;
+        fn owner(h: *Handler) *Output {
+            const stream: *c.TerminalStream = @fieldParentPtr("handler", h);
+            const engine: *Engine = @fieldParentPtr("stream", stream);
+            return engine.out;
+        }
+        fn size(h: *Handler) ?c.size_report.Size {
+            return owner(h).geometry;
         }
 
         // Keep clipboard responses and other OSC traffic out of this channel.
@@ -5199,8 +5052,11 @@ pub const Terminal = struct {
 
         const identity = "Termole(" ++ @import("metadata").version ++ ")";
 
-        fn version(_: c.GhosttyTerminal, _: ?*anyopaque) callconv(.c) c.GhosttyString {
-            return .{ .ptr = identity.ptr, .len = identity.len };
+        fn deviceAttributes(_: *Handler) c.device_attributes.Attributes {
+            return .{};
+        }
+        fn version(_: *Handler) []const u8 {
+            return identity;
         }
 
         fn settingReply(bytes: []const u8) bool {
@@ -5223,9 +5079,10 @@ pub const Terminal = struct {
         }
 
         // ConPTY handles many other queries itself. Forward only recognized reports.
-        fn reply(_: c.GhosttyTerminal, data: ?*anyopaque, ptr: [*]const u8, len: usize) callconv(.c) void {
-            const self: *Output = @ptrCast(@alignCast(data.?));
-            const bytes = ptr[0..len];
+        fn reply(h: *Handler, bytes: []const u8) void {
+            const self = owner(h);
+            const len = bytes.len;
+
             if (self.window_query and std.mem.endsWith(u8, bytes, "t")) return;
             if (std.mem.eql(u8, bytes, "\x1b[0n")) return self.alerts.enqueue(bytes);
             if (len >= 6 and len <= 14 and std.mem.startsWith(u8, bytes, "\x1b[") and bytes[len - 1] == 'R') {
@@ -5278,49 +5135,49 @@ pub const Terminal = struct {
             if (fields.next() == null) self.alerts.enqueue(bytes);
         }
 
-        fn isText(mime: c.GhosttyString) bool {
+        fn isText(mime: []const u8) bool {
             return mime.len != 0 and std.mem.eql(u8, mime.ptr[0..mime.len], "text/plain");
         }
 
         // The parser owns the callback arguments. Only retain owned UTF-8.
-        fn clipWrite(_: c.GhosttyTerminal, data: ?*anyopaque, req: *const c.GhosttyClipboardWrite) callconv(.c) void {
-            const self: *Output = @ptrCast(@alignCast(data.?));
+        fn clipWrite(h: *Handler, req: c.clipboard.Write) void {
+            const self = owner(h);
             if (!self.clipboard_started) return;
             if (self.policy != .enabled and self.policy != .@"copy-enabled") return;
-            if (req.contents_len == 0) return self.clipboard.push(req.location, "");
-            if (req.contents_len != 1 or !isText(req.contents[0].mime)) return;
+            if (req.contents.len == 0) return self.clipboard.push(req.location, "");
+            if (req.contents.len != 1 or !isText(req.contents[0].mime)) return;
             const value = req.contents[0].data;
             self.clipboard.push(req.location, if (value.len == 0) "" else value.ptr[0..value.len]);
         }
 
-        fn clipRead(_: c.GhosttyTerminal, data: ?*anyopaque, req: *const c.GhosttyClipboardRead) callconv(.c) void {
-            const self: *Output = @ptrCast(@alignCast(data.?));
+        fn clipRead(h: *Handler, req: c.clipboard.Read) void {
+            const self = owner(h);
             if (!self.clipboard_started) return;
             if (self.policy != .enabled and self.policy != .@"paste-enabled") return;
-            if (req.list or req.mimes_len != 1 or !isText(req.mimes[0])) return;
+            if (req.list or req.mimes.len != 1 or !isText(req.mimes[0])) return;
             self.clipboard.push(req.location, null);
         }
 
-        fn renderHold(_: c.GhosttyTerminal, data: ?*anyopaque, held: bool) callconv(.c) void {
-            const self: *Output = @ptrCast(@alignCast(data.?));
+        fn renderHold(h: *Handler, held: bool) void {
+            const self = owner(h);
             self.render_deadline = if (held) GetTickCount64() + 1000 else null;
         }
 
-        fn bell(_: c.GhosttyTerminal, data: ?*anyopaque) callconv(.c) void {
-            const self: *Output = @ptrCast(@alignCast(data.?));
+        fn bell(h: *Handler) void {
+            const self = owner(h);
             if (self.observer.enabled) {
                 self.alerts.ring = true;
                 self.alerts.script_ring = self.script_events;
             }
         }
 
-        fn titleChanged(_: c.GhosttyTerminal, data: ?*anyopaque) callconv(.c) void {
-            const self: *Output = @ptrCast(@alignCast(data.?));
+        fn titleChanged(h: *Handler) void {
+            const self = owner(h);
             self.title_dirty = true;
         }
 
-        fn reset(_: c.GhosttyTerminal, data: ?*anyopaque) callconv(.c) void {
-            const self: *Output = @ptrCast(@alignCast(data.?));
+        fn reset(h: *Handler) void {
+            const self = owner(h);
             const revision = self.revision +% 1;
             const generation = self.screen_generation +% 1;
             const script_events = self.script_events;
@@ -5361,70 +5218,60 @@ pub const Terminal = struct {
             for (self.images.items) |image| image.deinit();
             self.images.deinit(alloc);
             self.clipboard.clear();
-            if (self.pivot != null) c.ghostty_tracked_grid_ref_free(self.pivot);
+            if (self.pivot != null) Anchor.release(self.pivot);
             for (&self.commands) |*command| command.clear();
-            self.* = .{ .osc_colors = .{ .defaults = self.osc_colors.defaults, .default_alpha = self.osc_colors.default_alpha }, .light_theme = self.light_theme, .visible = self.visible, .focused = self.focused, .kitty = .{ .serial = self.kitty.serial, .inhibit_focused = self.kitty.inhibit_focused }, .policy = self.policy, .geometry = self.geometry, .sixel_enabled = self.sixel_enabled, .sixel_colors = self.sixel_colors, .sixel_bg = self.sixel_bg };
+            self.* = .{ .engine = self.engine, .osc_colors = .{ .defaults = self.osc_colors.defaults, .default_alpha = self.osc_colors.default_alpha }, .light_theme = self.light_theme, .visible = self.visible, .focused = self.focused, .kitty = .{ .serial = self.kitty.serial, .inhibit_focused = self.kitty.inhibit_focused }, .policy = self.policy, .geometry = self.geometry, .sixel_enabled = self.sixel_enabled, .sixel_colors = self.sixel_colors, .sixel_bg = self.sixel_bg };
         }
 
-        fn event(handle: c.GhosttyTerminal, data: ?*anyopaque, info: [*c]const c.GhosttyTerminalSemanticPrompt) callconv(.c) void {
-            const self: *Output = @ptrCast(@alignCast(data.?));
-            if (self.script_events) self.alerts.shell.push(info);
+        fn event(h: *Handler, info: c.SemanticPrompt) void {
+            const self = owner(h);
+            const handle = &self.engine.core;
+            if (self.script_events) self.alerts.shell.push(&info);
+
             const term = Terminal{ .handle = handle, .output = self };
             const command = &self.commands[@intFromBool(term.isAlternate() catch return)];
-            switch (info.*.kind) {
-                c.GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START => {
-                    if (command.start != null) c.ghostty_tracked_grid_ref_free(command.start);
+            switch (info.kind) {
+                .output_start => {
+                    if (command.start != null) Anchor.release(command.start);
                     command.start = null;
                     const point = term.screenCursor() catch return;
                     command.after_cell = term.pendingWrap() catch return;
-                    var ref: c.GhosttyTrackedGridRef = null;
-                    if (c.ghostty_terminal_grid_ref_track(handle, point, &ref) == c.GHOSTTY_SUCCESS) command.start = ref;
+                    command.start = Anchor.track(term, .{ .screen = point }) catch null;
                 },
-                c.GHOSTTY_SEMANTIC_PROMPT_COMMAND_END, c.GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => {
+                .command_end, .prompt_start => {
                     if (command.start == null) return;
                     // Only a primary prompt can substitute for a missing D.
-                    if (info.*.kind == c.GHOSTTY_SEMANTIC_PROMPT_PROMPT_START and
-                        info.*.prompt_kind != c.GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY) return;
+                    if (info.kind == .prompt_start and
+                        info.prompt_kind != .primary) return;
                     defer {
-                        c.ghostty_tracked_grid_ref_free(command.start);
+                        Anchor.release(command.start);
                         command.start = null;
                     }
                     if (command.last) |bytes| alloc.free(bytes);
-                    command.last = term.captureOutput(command, info.*.kind == c.GHOSTTY_SEMANTIC_PROMPT_COMMAND_END) catch null;
+                    command.last = term.captureOutput(command, info.kind == .command_end) catch null;
                 },
                 else => {},
             }
         }
     };
 
-    fn screenCursor(self: Terminal) !c.GhosttyPoint {
-        var total: usize = 0;
-        var y: u16 = 0;
-        var x: u16 = 0;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &total) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_Y, &y) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_X, &x) != c.GHOSTTY_SUCCESS)
-            return error.InvalidGeometry;
-        const row = (total -| try self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS)) + y;
-        return .{ .tag = c.GHOSTTY_POINT_TAG_SCREEN, .value = .{ .coordinate = .{ .x = x, .y = std.math.cast(u32, row) orelse return error.InvalidGeometry } } };
+    fn screenCursor(self: Terminal) !c.Coordinate {
+        const cur = self.handle.screens.active.cursor;
+        return .{ .x = cur.x, .y = @intCast(self.pages().total_rows - self.handle.rows + cur.y) };
     }
 
     fn pendingWrap(self: Terminal) !bool {
-        var wrap = false;
-        if (c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &wrap) != c.GHOSTTY_SUCCESS)
-            return error.InvalidGeometry;
-        return wrap;
+        return self.handle.screens.active.cursor.pending_wrap;
     }
 
     // Freeze the completed range before a prompt can overwrite the same line.
     fn captureOutput(self: Terminal, command: *const Output.CommandOutput, explicit_end: bool) ![]u8 {
-        var start: c.GhosttyPointCoordinate = undefined;
-        if (c.ghostty_tracked_grid_ref_point(command.start, c.GHOSTTY_POINT_TAG_SCREEN, &start) != c.GHOSTTY_SUCCESS)
-            return error.NoCommandOutput;
+        var start = Anchor.position(command.start) orelse return error.NoCommandOutput;
         var end = try self.screenCursor();
-        const pos = &end.value.coordinate;
+        const pos = &end;
+
         const wrap = try self.pendingWrap();
-        const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+        const cols = try self.dimension(.cols);
         // A pending wrap places the logical boundary after the tracked cell.
         // Resolve it after reflow, when that cell may no longer end a row.
         var leading_break = false;
@@ -5451,11 +5298,8 @@ pub const Terminal = struct {
             }
         }
         if (pos.y < start.y or (pos.y == start.y and pos.x < start.x)) return error.NoCommandOutput;
-        var selection = c.GhosttySelection{ .rectangle = false };
-        const first = c.GhosttyPoint{ .tag = c.GHOSTTY_POINT_TAG_SCREEN, .value = .{ .coordinate = start } };
-        if (c.ghostty_terminal_grid_ref(self.handle, first, &selection.start) != c.GHOSTTY_SUCCESS or
-            c.ghostty_terminal_grid_ref(self.handle, end, &selection.end) != c.GHOSTTY_SUCCESS)
-            return error.NoCommandOutput;
+        const selection = SpanPins{ .start = self.pages().pin(.{ .screen = start }) orelse return error.NoCommandOutput, .end = self.pages().pin(.{ .screen = end }) orelse return error.NoCommandOutput };
+
         // The formatter drops trailing blank rows. Count hard boundaries
         // through the row before D, excluding soft wraps and the synthetic
         // line advance that a new prompt (A) can introduce.
@@ -5479,21 +5323,16 @@ pub const Terminal = struct {
     }
     // Caller owns the UTF-8 snapshot. Grid references never leave the session thread.
     pub fn text(self: Terminal, allocator: std.mem.Allocator, source: Source) ![]u8 {
-        const selection: ?c.GhosttySelection = switch (source) {
-            .active_selection => blk: {
-                var current: c.GhosttySelection = undefined;
-                const status = c.ghostty_terminal_get(self.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &current);
-                if (status == c.GHOSTTY_NO_VALUE) return error.NoSelection;
-                if (status != c.GHOSTTY_SUCCESS) return error.SelectionFailed;
-                break :blk current;
-            },
+        const selection: ?SpanPins = switch (source) {
+            .active_selection => self.selectedPins() orelse return error.NoSelection,
+
             .scrollback => null,
             .command_output => return allocator.dupe(u8, self.output.commands[@intFromBool(try self.isAlternate())].last orelse return error.NoCommandOutput),
             .visible => .{
                 .start = try self.viewportRef(.{ .x = 0, .y = 0 }),
                 .end = try self.viewportRef(.{
-                    .x = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS) - 1,
-                    .y = try self.dimension(c.GHOSTTY_TERMINAL_DATA_ROWS) - 1,
+                    .x = try self.dimension(.cols) - 1,
+                    .y = try self.dimension(.rows) - 1,
                 }),
                 .rectangle = false,
             },
@@ -5502,9 +5341,9 @@ pub const Terminal = struct {
         return self.formatRange(allocator, selection);
     }
 
-    fn formatRange(self: Terminal, allocator: std.mem.Allocator, selection: ?c.GhosttySelection) ![]u8 {
+    fn formatRange(self: Terminal, allocator: std.mem.Allocator, selection: ?SpanPins) ![]u8 {
         if (selection) |range| if (range.rectangle and self.output.padding != null) {
-            const cols = try self.dimension(c.GHOSTTY_TERMINAL_DATA_COLS);
+            const cols = try self.dimension(.cols);
             const a = try self.screenOffset(range.start, cols);
             const b = try self.screenOffset(range.end, cols);
             var result: std.ArrayList(u8) = .empty;
@@ -5527,28 +5366,18 @@ pub const Terminal = struct {
         return self.formatCells(allocator, selection, true);
     }
 
-    fn formatCells(self: Terminal, allocator: std.mem.Allocator, selection: ?c.GhosttySelection, trim: bool) ![]u8 {
+    fn formatCells(self: Terminal, allocator: std.mem.Allocator, selection: ?SpanPins, trim: bool) ![]u8 {
         const unwrap = if (selection) |range| !range.rectangle else true;
-        var fmt: c.GhosttyFormatter = null;
-        if (c.ghostty_formatter_terminal_new(null, &fmt, self.handle) != c.GHOSTTY_SUCCESS)
-            return error.FormatFailed;
-        defer c.ghostty_formatter_free(fmt);
-        if (!trim and c.ghostty_formatter_set(fmt, c.GHOSTTY_FORMATTER_OPT_TRIM, &trim) != c.GHOSTTY_SUCCESS)
-            return error.FormatFailed;
-        if (c.ghostty_formatter_set(fmt, c.GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap) != c.GHOSTTY_SUCCESS)
-            return error.FormatFailed;
-        if (selection) |*range| {
-            if (c.ghostty_formatter_set(fmt, c.GHOSTTY_FORMATTER_OPT_SELECTION, range) != c.GHOSTTY_SUCCESS)
-                return error.FormatFailed;
-        }
-        var len: usize = 0;
-        const result = c.ghostty_formatter_format_buf(fmt, null, 0, &len);
-        if (result != c.GHOSTTY_OUT_OF_SPACE and result != c.GHOSTTY_SUCCESS)
-            return error.FormatFailed;
-        const buf = try allocator.alloc(u8, len);
+        var fmt: c.formatter.TerminalFormatter = .init(self.handle, .plain);
+        fmt.opts.unwrap = unwrap;
+        fmt.opts.trim = trim;
+        if (selection) |sel| fmt.content = .{ .selection = sel.native() };
+        var aw = std.Io.Writer.Allocating.init(allocator);
+        defer aw.deinit();
+        try fmt.format(&aw.writer);
+        const buf = try aw.toOwnedSlice();
         errdefer allocator.free(buf);
-        if (len != 0 and (c.ghostty_formatter_format_buf(fmt, buf.ptr, len, &len) != c.GHOSTTY_SUCCESS or len != buf.len))
-            return error.FormatFailed;
+
         if (self.output.padding) |p| {
             if (std.mem.indexOf(u8, buf, &p.bytes) != null) {
                 var from: usize = 0;
@@ -5586,14 +5415,13 @@ test "long OSC 8 preserves groups across wrapping and rectangle edits without sh
     const command = "\x1b]8;id=" ++ pad ++ ";" ++ uri ++ "\x07";
     term.write(command ++ "123456789" ++ command ++ "X\x1b[2;1;2;2;1$rY");
     try std.testing.expectEqual(@as(usize, 2), term.output.osc_colors.long.names.count());
-    var ids = Terminal.LinkIds{};
-    defer ids.deinit();
+
     const a = std.testing.allocator;
     for ([_]Terminal.Cell{ .{ .x = 7, .y = 0 }, .{ .x = 0, .y = 1 }, .{ .x = 1, .y = 1 }, .{ .x = 2, .y = 1 } }) |cell| {
         const hit = try term.linkAt(a, cell) orelse return error.MissingLink;
         defer a.free(hit);
         try std.testing.expectEqualStrings(uri, hit);
-        try std.testing.expectEqualStrings(&pad, try ids.read(term, cell) orelse return error.MissingId);
+        try std.testing.expectEqualStrings(&pad, try term.linkIdAt(cell) orelse return error.MissingId);
     }
     const name = term.output.osc_colors.long.names.get(uri).?;
     other.write("\x1b]8;;");
@@ -5703,17 +5531,16 @@ test "OSC 8 counts UTF-8 bytes across split writes and resumes within the same w
     try std.testing.expectEqualStrings("https://next", last);
 }
 
-test "OSC 8 ID in a VT selection" {
+test "OSC 8 explicit ID and URI survive styled and long links" {
     var term = try Terminal.init(40, 3);
     defer term.deinit();
     term.write("\x1b]8;id=first;https://example.org\x07label\x1b]8;;\x07 plain");
-    var reader = Terminal.LinkIds{};
-    defer reader.deinit();
-    try std.testing.expectEqualStrings("first", (try reader.read(term, .{ .x = 2, .y = 0 })).?);
+
+    try std.testing.expectEqualStrings("first", (try term.linkIdAt(.{ .x = 2, .y = 0 })).?);
     term.write("\x1b]8;;https://example.org\x07other\x1b]8;;\x07");
-    try std.testing.expect(try reader.read(term, .{ .x = 12, .y = 0 }) == null);
+    try std.testing.expect(try term.linkIdAt(.{ .x = 12, .y = 0 }) == null);
     term.write("\r\n\x1b[1;34m\x1b]8;id=styled;https://example.org\x07a b\x1b]8;;\x07");
-    try std.testing.expectEqualStrings("styled", (try reader.read(term, .{ .x = 1, .y = 1 })).?);
+    try std.testing.expectEqualStrings("styled", (try term.linkIdAt(.{ .x = 1, .y = 1 })).?);
     const long_uri = "https://example.org/".* ++ @as([1980]u8, @splat('x'));
     const cell = Terminal.Cell{ .x = 0, .y = 2 };
     term.write("\x1b[3;1H\x1b]8;id=long;");
@@ -5722,9 +5549,9 @@ test "OSC 8 ID in a VT selection" {
     const uri = try term.explicitLinkAt(std.testing.allocator, cell) orelse return error.MissingLink;
     defer std.testing.allocator.free(uri);
     try std.testing.expectEqual(long_uri.len, uri.len);
-    try std.testing.expectEqualStrings("long", try reader.read(term, cell) orelse return error.MissingId);
-    try std.testing.expect(reader.overflow.items.len > long_uri.len);
-    try std.testing.expectEqualStrings("first", (try reader.read(term, .{ .x = 2, .y = 0 })).?);
+    try std.testing.expectEqualStrings("long", try term.linkIdAt(cell) orelse return error.MissingId);
+    try std.testing.expectEqualStrings(&long_uri, uri);
+    try std.testing.expectEqualStrings("first", (try term.linkIdAt(.{ .x = 2, .y = 0 })).?);
 }
 
 test "links use OSC 8 targets, include wide tails and end with the closing marker" {
@@ -6192,7 +6019,7 @@ test "OSC color queries return current RGB values" {
     term.write("\x1b]4;255;#224466\x07\x1b]4;255;?\x1b\\\x1b]12;?\x07");
     try std.testing.expectEqualStrings("\x1b]4;255;rgb:2222/4444/6666\x1b\\\x1b]12;rgb:abab/1212/3434\x07", term.takeAlerts().replies());
     for ([_][]const u8{ "\x1b]52;rgb:0000/0000/0000\x07", "\x1b]4;256;rgb:0000/0000/0000\x07", "\x1b]10;rgb:0000/00\x1b0/0000\x07", "\x1b]10;rgb:0000/0000/0000x" }) |bad|
-        Terminal.Output.reply(term.handle, term.output, bad.ptr, bad.len);
+        Terminal.Output.reply(&term.output.engine.stream.handler, bad);
     try std.testing.expectEqualStrings("", term.takeAlerts().replies());
 }
 
@@ -6492,15 +6319,13 @@ test "size replies are ordered, bounded and follow the committed grid" {
     try std.testing.expect(std.mem.endsWith(u8, full.replies(), "\x1b[6;1;1t"));
 }
 
-fn expectRectStyle(expected: c.GhosttyStyle, actual: c.GhosttyStyle) !void {
+fn expectRectStyle(expected: c.Style, actual: c.Style) !void {
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
 }
 
-fn rectTestStyle(term: Terminal, x: u16, y: u16) !c.GhosttyStyle {
+fn rectTestStyle(term: Terminal, x: u16, y: u16) !c.Style {
     const ref = try term.viewportRef(.{ .x = x, .y = y });
-    var style: c.GhosttyStyle = undefined;
-    if (c.ghostty_grid_ref_style(&ref, &style) != c.GHOSTTY_SUCCESS) return error.InvalidCell;
-    return style;
+    return ref.style(ref.rowAndCell().cell);
 }
 
 test "rectangle edits preserve pending wrap, edited edge style and saved cursor" {
@@ -6511,12 +6336,12 @@ test "rectangle edits preserve pending wrap, edited edge style and saved cursor"
         term.write(edge);
         const style = try rectTestStyle(term, 3, 0);
         term.write("\x1b[32m\x1b[88;3;1;3;2$x");
-        var pending = false;
-        try std.testing.expect(c.ghostty_terminal_get(term.handle, c.GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &pending) == c.GHOSTTY_SUCCESS and pending);
+        try std.testing.expect(try term.pendingWrap());
+
         try expectRectStyle(style, try rectTestStyle(term, 3, 0));
         term.write("!");
         try std.testing.expectEqual(Terminal.Cell{ .x = 1, .y = 1 }, try term.insertionCell());
-        try std.testing.expectEqual(2, (try rectTestStyle(term, 0, 1)).fg_color.value.palette);
+        try std.testing.expectEqual(2, (try rectTestStyle(term, 0, 1)).fg_color.value().palette);
         term.write("\x1b8");
         try std.testing.expectEqual(Terminal.Cell{ .x = 1, .y = 3 }, try term.insertionCell());
         const text = try term.text(std.testing.allocator, .visible);
@@ -6537,8 +6362,8 @@ test "pending wrap uses the edited edge across all rectangle operations" {
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualStrings(&.{ 'a', 'b', 'c', last, '!' }, std.mem.trimEnd(u8, text, "\n"));
         const style = try rectTestStyle(term, 3, 0);
-        if (op[op.len - 1] == 'r') try std.testing.expect(style.flags & c.GHOSTTY_STYLE_FLAG_BOLD != 0);
-        if (op[op.len - 1] == 't') try std.testing.expect(style.flags & c.GHOSTTY_STYLE_FLAG_INVERSE != 0);
+        if (op[op.len - 1] == 'r') try std.testing.expect(style.flags.bold);
+        if (op[op.len - 1] == 't') try std.testing.expect(style.flags.inverse);
     }
 }
 
@@ -6555,13 +6380,12 @@ test "rectangle attribute edits preserve adjacent OSC 8 ids with the same URI" {
     var term = try Terminal.init(12, 3);
     defer term.deinit();
     term.write("\x1b]8;id=a;https://x\x07ab\x1b]8;id=b;https://x\x07cd\x1b]8;;https://x\x07ef\x1b]8;;\x07");
-    var reader = Terminal.LinkIds{};
-    defer reader.deinit();
+
     for ([_][]const u8{ "\x1b[1;1;1;6;1$r", "\x1b[1;1;1;6;7$t" }) |op| {
         term.write(op);
-        try std.testing.expectEqualStrings("a", try reader.read(term, .{ .x = 1, .y = 0 }) orelse return error.MissingId);
-        try std.testing.expectEqualStrings("b", try reader.read(term, .{ .x = 2, .y = 0 }) orelse return error.MissingId);
-        try std.testing.expect(try reader.read(term, .{ .x = 4, .y = 0 }) == null);
+        try std.testing.expectEqualStrings("a", try term.linkIdAt(.{ .x = 1, .y = 0 }) orelse return error.MissingId);
+        try std.testing.expectEqualStrings("b", try term.linkIdAt(.{ .x = 2, .y = 0 }) orelse return error.MissingId);
+        try std.testing.expect(try term.linkIdAt(.{ .x = 4, .y = 0 }) == null);
     }
 }
 
@@ -6589,7 +6413,7 @@ test "oversized unrelated OSC cannot disable rectangle editing" {
     term.write("8;");
     term.write(&@as([5000]u8, @splat('x')));
     term.write("\x07\x1b[1;1;1;2;1$r");
-    try std.testing.expect((try rectTestStyle(term, 0, 0)).flags & c.GHOSTTY_STYLE_FLAG_BOLD != 0);
+    try std.testing.expect((try rectTestStyle(term, 0, 0)).flags.bold);
 }
 
 test "DECCRA isolates copied text from active OSC 8 and DECSCA pens" {
@@ -6622,7 +6446,7 @@ test "DECCRA copies overlapping rows and clips wide glyphs without changing curs
     try std.testing.expectEqualStrings("abcd\neabcd\nhefg瓦\n hijk", std.mem.trimEnd(u8, before, "\n"));
     term.write("!");
     const current = try rectTestStyle(term, 4, 2);
-    try std.testing.expect(current.flags & c.GHOSTTY_STYLE_FLAG_ITALIC != 0 and current.fg_color.value.rgb.b == 8);
+    try std.testing.expect(current.flags.italic and current.fg_color.value().rgb.b == 8);
     const text = try term.text(std.testing.allocator, .visible);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("abcd\neabcd\nhefg!\n hijk", std.mem.trimEnd(u8, text, "\n"));
@@ -6641,11 +6465,11 @@ test "DECCARA and DECRARA style unwritten cells without overwriting wide halves"
     var term = try Terminal.init(8, 3);
     defer term.deinit();
     term.write("瓦\x1b[1;6H瓦\x1b[1;2;2;6;7$r");
-    for (2..5) |x| try std.testing.expect((try rectTestStyle(term, @intCast(x), 0)).flags & c.GHOSTTY_STYLE_FLAG_INVERSE != 0);
+    for (2..5) |x| try std.testing.expect((try rectTestStyle(term, @intCast(x), 0)).flags.inverse);
     term.write("\x1b[2;3;2;4;7$t");
     for (0..8) |x| {
         const style = try rectTestStyle(term, @intCast(x), 1);
-        try std.testing.expectEqual(x == 1 or x == 4 or x == 5, style.flags & c.GHOSTTY_STYLE_FLAG_INVERSE != 0);
+        try std.testing.expectEqual(x == 1 or x == 4 or x == 5, style.flags.inverse);
     }
     const result = try term.text(std.testing.allocator, .visible);
     defer std.testing.allocator.free(result);
@@ -6658,7 +6482,10 @@ test "DECCARA and DECRARA change only requested attributes within bounds" {
     term.write("\x1b[3;38;5;124;48;2;5;6;7;58;5;4mabcde\x1b[1;2;1;4;1;4;5;7$r");
     const original = try rectTestStyle(term, 0, 0);
     var expected = original;
-    expected.flags |= c.GHOSTTY_STYLE_FLAG_BOLD | c.GHOSTTY_STYLE_FLAG_BLINK | c.GHOSTTY_STYLE_FLAG_INVERSE | (1 << c.GHOSTTY_STYLE_UNDERLINE_SHIFT);
+    expected.flags.bold = true;
+    expected.flags.blink = true;
+    expected.flags.inverse = true;
+    expected.flags.underline = .single;
     try expectRectStyle(expected, try rectTestStyle(term, 1, 0));
     term.write("\x1b[1;2;1;2;0$t\x1b[1;3;1;3;22;24;25;27$r!");
     for ([_]u16{ 1, 2, 4, 5 }) |x| try expectRectStyle(original, try rectTestStyle(term, x, 0));
@@ -8299,7 +8126,7 @@ test "alternate switches retire only alternate Sixel images" {
         try std.testing.expectEqual(primary * 2, term.output.pixel_count);
         term.write("\x1b[?" ++ id ++ "l");
         try std.testing.expectEqual(primary, term.output.pixel_count);
-        try std.testing.expect(term.output.images.items[0].screen == c.GHOSTTY_TERMINAL_SCREEN_PRIMARY);
+        try std.testing.expect(term.output.images.items[0].screen == .primary);
     }
 }
 
@@ -8732,8 +8559,8 @@ test "triple click excludes every column of sized quotes across soft wraps" {
         const selected = try term.text(a, .active_selection);
         defer a.free(selected);
         try std.testing.expectEqualStrings("a中文b", selected);
-        var range: c.GhosttySelection = undefined;
-        try std.testing.expect(c.ghostty_terminal_get(term.handle, c.GHOSTTY_TERMINAL_DATA_SELECTION, &range) == c.GHOSTTY_SUCCESS);
+        const range = term.selectedPins().?;
+
         try std.testing.expectEqual(7, try term.screenOffset(range.start, 10));
         try std.testing.expectEqual(13, try term.screenOffset(range.end, 10));
     }
