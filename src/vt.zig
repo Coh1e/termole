@@ -2686,7 +2686,10 @@ pub const Terminal = struct {
     pub fn paste(self: Terminal, payload: []u8, output: []u8, confirmed: bool) ![]const u8 {
         if (payload.len == 0) return &.{};
         const bracketed = try self.privateMode(2004);
-        if (!confirmed and !bracketed and (std.mem.indexOfScalar(u8, payload, '\r') != null or !c.input.isSafePaste(payload)))
+        // DECSET 2004 changes the wire format, not permission to send lines.
+        // Check the original snapshot before normalizing CRLF in place.
+        if (!confirmed and (std.mem.indexOfAny(u8, payload, "\r\n") != null or
+            (!bracketed and !c.input.isSafePaste(payload))))
             return error.ConfirmPaste;
         var len: usize = 0;
         var i: usize = 0;
@@ -8677,7 +8680,14 @@ test "paste honors DECSET 2004, normalizes Windows lines and strips escape injec
     try std.testing.expectEqualStrings("中文\rb\rc\r", try term.paste(&lines, &out, true));
     term.write("\x1b[?2004h");
     var payload = "x\r\ny\x1b[201~".*;
-    try std.testing.expectEqualStrings("\x1b[200~x\ny[201~\x1b[201~", try term.paste(&payload, &out, false));
+    try std.testing.expectError(error.ConfirmPaste, term.paste(&payload, &out, false));
+    try std.testing.expectEqualStrings("x\r\ny\x1b[201~", &payload);
+    try std.testing.expectEqualStrings("\x1b[200~x\ny[201~\x1b[201~", try term.paste(&payload, &out, true));
+    for ([_]u8{ '\r', '\n' }) |end| {
+        var trailing = [_]u8{ 'a', end };
+        try std.testing.expectError(error.ConfirmPaste, term.paste(&trailing, &out, false));
+        try std.testing.expectEqualStrings("\x1b[200~a\n\x1b[201~", try term.paste(&trailing, &out, true));
+    }
     var unicode = "中文🦀\u{80}\u{9b}201~\u{9f}\u{a0}尾".*;
     try std.testing.expectEqualStrings("\x1b[200~中文🦀201~\u{a0}尾\x1b[201~", try term.paste(&unicode, &out, false));
     try std.testing.expectEqualStrings("", try term.paste(&.{}, &out, false));

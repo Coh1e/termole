@@ -377,6 +377,14 @@ pub fn build(b: *std.Build) void {
     shells.expectStdErrEqual("");
     b.step("test-shell", "Verify direct CMD and interactive PowerShell pipe results").dependOn(&shells.step);
     test_step.dependOn(&shells.step);
+
+    // Explicit only: drives real foreground keys and uses the desktop clipboard.
+    const paste = b.addSystemCommand(&.{ "pwsh", "-NoProfile", "-STA", "-File" });
+    paste.addFileArg(b.path("tests/shell-paste.ps1"));
+    paste.addArg("-Exe");
+    paste.addArtifactArg(app);
+    paste.has_side_effects = true;
+    b.step("test-shell-paste", "Check interactive paste prompts in CMD, Clink and PowerShell").dependOn(&paste.step);
     test_step.dependOn(&hosted_check.step);
     test_step.dependOn(&hosted_io.step);
     for ([_][]const u8{ "winhttp", "ws2_32", "user32", "imm32", "ole32", "advapi32", "shell32", "d2d1", "dwrite", "d3d11", "dxguid", "shcore", "dwmapi", "gdi32" }) |lib| app.root_module.linkSystemLibrary(lib, .{});

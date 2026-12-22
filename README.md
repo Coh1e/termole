@@ -6,9 +6,9 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 从 v0.2.2 升级时，请将 `applet -- PROGRAM` 改为 `--pipe -e PROGRAM`。旧子命令已移除。脚本请改用 [termole.run 的管道选项](#从脚本启动管道任务)。
 
-## 下载并运行 v0.2.7
+## 下载并运行 v0.2.8
 
-[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.7/termole.exe)
+[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.8/termole.exe)
 
 只需下载这一个文件，双击即可打开默认 Shell。无需安装或解压。目标系统为 Windows 10 1809 及以上版本（x64），已在 Windows 11 x64 验证，Windows 10 1809 和早期 Windows 11 尚未实机验证。
 
@@ -24,7 +24,7 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 Termole 支持 CMD 和 PowerShell 直接等待进程并接收结果。Windows 11 24H2（内部版本 26100）及以上使用内嵌的[控制台分配策略](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy)，双击只打开 Termole 窗口。仍以 Windows 10 1809 x64 为最低目标，较旧系统双击时可能出现额外控制台。
 
-[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.7) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.7/docs/plan/parity/results.md)
+[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.8) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.8/docs/plan/parity/results.md)
 
 ## 构建和测试 Zig 版
 
@@ -54,6 +54,7 @@ zig build terminfo "-Dtic=C:\Program Files\Git\usr\bin\tic.exe" -p zig-info
 - `zig build test-input` 检查日志自动着色、URL 标签、正则匹配、高精度滚轮的累积和方向切换。键盘测试向窗口处理函数传入固定的修饰键状态和按键消息，由真实 ConPTY 子进程核对收到的字节。完整测试已包含这些用例，请分开运行两个命令，以免窗口争抢焦点。
 - `zig build test-script` 检查 QuickJS 模块、脚本重载、事件、定时器、外部进程和本地 HTTP 请求。
 - `zig build test-render` 用 Direct2D 在内存位图中检查文字压缩、矩形选区、链接下划线和 Sixel 边界，覆盖开启和关闭伽马校正两种设置。该测试不涉及桌面合成和窗口呈现。
+- `zig build test-shell-paste` 在已解锁的桌面验证 CMD、Clink、Windows PowerShell 的 Ctrl+Shift+V、确认框像素、拒绝、同意和长预览翻页。需要 PATH 中有 pwsh 和 clink。单独运行，期间暂停键鼠操作。测试会临时替换系统剪贴板，结束时尝试恢复，建议先保存重要内容。
 - `zig build test-shell` 在隔离桌面验证交互式 CMD 直接输出、PowerShell 直接赋值与退出码。默认使用系统 findstr，PATH 中有 pwsh 或 fzf 时也覆盖相应程序。在 Windows 11 24H2 及以上还检查无父控制台启动未分配额外控制台。
 - `zig build test-hosted` 在独立的 Windows 桌面上启动真实窗口和子进程，检查 Server 会话隔离、管道任务双向字节流、热重载、Pipe、搜索和脚本控制。确认浮层、系统菜单和键盘移动窗口都在该桌面内操作，不切换用户桌面。此步骤不检查渲染像素。
 - `zig build test-pipe-reload` 启动两个管道任务，连续重载脚本两次，核对任务 ID、二进制输出、写入完成通知、EOF、诊断和退出码。每次执行都会重新启动测试进程。
@@ -138,7 +139,7 @@ Termole 在终端内绘制确认浮层。读取剪贴板时通常在底部提示
 
 `[security]` 下的 `osc52` 控制终端程序通过 OSC 52 访问纯文本剪贴板。默认 `"disabled"`，`"copy-enabled"` 允许程序写入，`"paste-enabled"` 允许程序请求读取，`"enabled"` 允许两个方向。只有焦点窗口处理请求，读取时需逐次确认，最多返回 64 KiB UTF-8 文本。`c` 对应 Windows 剪贴板，`p` 和 `s` 对应当前窗口的主选区。写入 `cp` 会更新两处，查询 `pc` 优先读取主选区，主选区没有数据时才请求读取 Windows 剪贴板。确认浮层显示本次读取的来源，拒绝后不会尝试其他来源。此设置不控制手动快捷键和脚本 API。切换到其他应用、重新应用权限或终端收到软重置（DECSTR）或硬重置（RIS）时，未完成的请求会被丢弃，正在等待的剪贴板确认浮层也会关闭。仓库随附的 ConPTY 已验证可转发 `cp` 写入和 `pc`、`sc` 查询。
 
-搜索时，两种来源的文字都粘贴到搜索框。每个换行（CRLF、LF 或 CR）转换为一个空格，保留原有的连续空格。向终端粘贴时会过滤 ESC、BEL 和 Unicode C1 控制字符，保留制表符。终端程序未开启括号粘贴模式时，粘贴含回车或换行的文本会先请求确认。应用接管鼠标时，按住 Shift 再按中键可使用本地粘贴。
+搜索时，两种来源的文字都粘贴到搜索框。每个换行（CRLF、LF 或 CR）转换为一个空格，保留原有的连续空格。向终端粘贴时会过滤 ESC、BEL 和 Unicode C1 控制字符，保留制表符。粘贴含回车或换行的文本（包括末尾的单个换行）会先请求确认。开启括号粘贴模式时也会提示，同意后才发送带括号粘贴标记的内容。应用接管鼠标时，按住 Shift 再按中键可使用本地粘贴。
 
 在 `config.toml` 中可以设置鼠标指针和备用屏幕滚动行为。
 

@@ -2,6 +2,11 @@
 
 在 Windows 10 1809 及以上 x64 系统上用 Zig 实现 foot 可迁移功能与 [设计索引](../design/README.md) 所列能力的超集。用户可以独立运行 Shell 和 TUI，也可以从桌面工作流使用 `--pipe` 启动交互程序，通过标准流交换数据并取得退出状态。
 
+## 多行粘贴确认
+
+- [x] v0.2.7 的 CMD 用 `prompt $e[?2004hPasteReady$G` 复现直接粘贴。现于规范化前检查原文 CR/LF，批准后保留 DECSET 2004 编码。ReleaseSafe 下 `test-vt test-input single` 64/64 步、290/290 测试通过。
+- [x] 新增独立 `zig build test-shell-paste`，ReleaseSafe 53/53 步通过。真实桌面检查 CMD、带提示符过滤器的 Clink、Windows PowerShell、显式开启括号粘贴的 CMD，核对 Ctrl+Shift+V、浮层像素、默认拒绝与批准后的屏幕文本。另用 clip 写入 200 行检查翻页和 Esc。旧版前三种默认会话也能弹框，未证实用户原窗口当时的模式。
+
 ## 内置 TUI 交互
 
 - [x] 按[设计验收条件](../design/rendering.md#内置-tui-交互)实现底部确认栏和居中预览，覆盖链接、外部命令、危险粘贴、剪贴板授权。
