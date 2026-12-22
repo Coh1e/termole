@@ -4,7 +4,7 @@
 
 ## 发布 v0.2.4
 
-- [ ] 提交并推送本阶段改动，发布正式版并设为 Latest，仅上传 termole.exe。核对版本、交互式 Shell 和匿名下载哈希。
+- [x] 发布提交 ded40f0 已推送。[v0.2.4](https://github.com/Coh1e/termole/releases/tag/v0.2.4) 正式版已设为 Latest。使用全新 Zig 缓存从提交归档构建，ReleaseSafe single 和 test-shell 共 52/52 步成功。匿名下载唯一附件 termole.exe，版本 0.2.4，SHA-256 与构建产物一致（4cfb142f8cdec4a545ea02a1c2363927656dce82eb2a99bcb456eb658bbc63b9）。
 
 ## 清理旧工程并接入原生 Zig VT 核心
 
