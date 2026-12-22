@@ -429,19 +429,22 @@ pub const Source = struct {
     // losing an active configuration during reload must preserve the session.
     pub fn discover(self: *Source, arena: std.mem.Allocator) !void {
         if (self.path != null) return;
-        const env = std.process.Environ{ .block = .global };
-        const root = env.getWindows(std.unicode.utf8ToUtf16LeStringLiteral("APPDATA")) orelse return;
-        if (root.len == 0) return;
-        const base = try std.unicode.wtf16LeToWtf8Alloc(arena, root);
-        // Reject relative and current-drive-rooted paths, even with a valid cwd.
-        if (!std.fs.path.isAbsolute(base) or (std.fs.path.isSep(base[0]) and
-            (base.len < 2 or !std.fs.path.isSep(base[1])))) return error.InvalidAppDataPath;
-        const path = try std.fs.path.join(arena, &.{ base, "Termole", "termole.toml" });
+        const paths = @import("user_paths");
+        if (try paths.root(arena, .config)) |base| {
+            if (try self.tryConfig(arena, base, "termole")) return;
+        }
+        // Only read an existing legacy profile. Never create or migrate it.
+        if (try paths.envPath(arena, "APPDATA")) |base| _ = try self.tryConfig(arena, base, "Termole");
+    }
+
+    fn tryConfig(self: *Source, arena: std.mem.Allocator, base: []const u8, folder: []const u8) !bool {
+        const path = try std.fs.path.join(arena, &.{ base, folder, "termole.toml" });
         _ = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return,
+            error.FileNotFound => return false,
             else => return err,
         };
         self.path = path;
+        return true;
     }
 
     pub fn reloadable(self: Source) bool {
@@ -738,8 +741,7 @@ const Loader = struct {
     fn include(self: *Loader, cfg: *Config, path: []const u8) !void {
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidIncludePath;
         const expanded = if (std.mem.startsWith(u8, path, "~/") or std.mem.startsWith(u8, path, "~\\")) blk: {
-            const env = std.process.Environ{ .block = .global };
-            const home = try env.getAlloc(self.arena, "USERPROFILE");
+            const home = try @import("user_paths").homeDir(self.arena) orelse return error.InvalidIncludePath;
             break :blk try std.fs.path.join(self.arena, &.{ home, path[2..] });
         } else path;
         if (!std.fs.path.isAbsolute(expanded) or (std.fs.path.isSep(expanded[0]) and (expanded.len < 2 or !std.fs.path.isSep(expanded[1])))) return error.InvalidIncludePath;

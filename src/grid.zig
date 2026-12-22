@@ -168,6 +168,15 @@ pub const Glyph = struct {
 };
 
 pub const Grid = struct {
+    const ascii = blk: {
+        var units: [128]u16 = undefined;
+        for (&units, 0..) |*unit, i| unit.* = @intCast(i);
+        break :blk units;
+    };
+
+    // Scratch storage is borrowed only for the duration of a synchronous paint.
+    frame: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+
     table: ?*Compositions = null,
     items: []const []const u8 = &.{},
 
@@ -221,6 +230,7 @@ pub const Grid = struct {
 
     pub fn deinit(self: *Grid) void {
         self.snapshot(null);
+        self.frame.deinit();
         self.state.deinit(std.heap.page_allocator);
     }
 
@@ -252,6 +262,12 @@ pub const Grid = struct {
     }
 
     fn cluster(self: *Grid, arena: std.mem.Allocator, forced: *u16, spacer: *bool) ![]const u16 {
+        const raw = self.cells.items(.raw)[self.x_index];
+        if (!raw.hasText()) return &.{};
+        if (!raw.hasGrapheme()) {
+            const cp = raw.codepoint();
+            if (cp < ascii.len) return ascii[cp..][0..1];
+        }
         var scratch: [64]u8 = undefined;
         const buf = try self.clusterBytes(self.x_index, &scratch, arena);
 
@@ -315,6 +331,7 @@ pub const Grid = struct {
         if (bg_override) |bg| self.background = bg;
 
         var glyphs: std.ArrayList(Glyph) = .empty;
+        try glyphs.ensureTotalCapacityPrecise(arena, @as(usize, self.columns) * self.state.rows);
         const palette = self.state.colors.palette;
 
         // Overlay defaults and indexed glyphs must use the same snapshot,

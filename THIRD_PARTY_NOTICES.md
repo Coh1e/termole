@@ -55,7 +55,7 @@ commit `c0a193e031f01fb50bf6f7be4381990a3753f7cf`.
 ## libghostty-vt
 
 Termole builds the native Zig module from [vt-1.0.1](https://github.com/ghostty-org/ghostty/tree/vt-1.0.1) (MIT).
-See [source pins](third_party/libghostty-vt/SOURCE.txt) and the licenses in that directory for Ghostty, uucode, Unicode data, the UTF-8 decoder and Wuffs. The single executable includes these notices in `--licenses`.
+See [source pins](third_party/libghostty-vt/SOURCE.txt) and the licenses in that directory for Ghostty, uucode, Unicode data, the UTF-8 decoder, Wuffs, Highway and simdutf. The single executable includes these notices in `--licenses`.
 
 ## QuickJS
 

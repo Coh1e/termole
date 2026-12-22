@@ -383,7 +383,9 @@ pub const Session = struct {
         errdefer _ = CloseHandle(input);
         var output: H = undefined;
         var child_out: H = undefined;
-        if (CreatePipe(&output, &child_out, null, 0) == 0) return error.PipeFailed;
+        // Leave room for a second ConPTY write while the reader parses
+        // the previous batch. ReadFile still returns on the first bytes.
+        if (CreatePipe(&output, &child_out, null, 64 * 1024) == 0) return error.PipeFailed;
         errdefer _ = CloseHandle(output);
         // On launch failure close the console and the local write end before
         // joining the reader. Its ReadFile must see EOF while output is valid.
@@ -468,7 +470,7 @@ pub const Session = struct {
     }
 
     fn drain(output: H, sink: anytype) void {
-        var buf: [16384]u8 = undefined;
+        var buf: [32 * 1024]u8 = undefined;
         while (true) {
             var count: u32 = 0;
             if (ReadFile(output, &buf, buf.len, &count, null) == 0) {

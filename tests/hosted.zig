@@ -846,6 +846,20 @@ fn postEofMarker(hwnd: c.HWND) !void {
     }
 }
 
+// CONIN$ remains open after the redirected stdin pipe reaches EOF. An
+// empty successful console read supplies no protocol byte. The probe's
+// watchdog still bounds the wait, and errors and unexpected bytes fail.
+fn eofConsoleByte(keyboard: c.HANDLE) u8 {
+    var byte: [1]u8 = undefined;
+    var count: u32 = 0;
+    while (true) {
+        if (c.ReadFile(keyboard, &byte, 1, &count, null) == 0)
+            c.ExitProcess(0x5d000000 | (c.GetLastError() & 0xffffff));
+        if (count == 1) return byte[0];
+        c.Sleep(1);
+    }
+}
+
 fn eofProbe(io: std.Io, redirect: bool) !void {
     // The redirected case includes three reloads and four title handshakes.
     // The parent still enforces a separate timeout on every operation.
@@ -881,7 +895,7 @@ fn eofProbe(io: std.Io, redirect: bool) !void {
     if (c.WriteFile(display, gate, gate.len, &size, null) == 0 or size != gate.len) return error.PromptFailed;
     var matched: usize = 0;
     for (0..buf.len + eof_marker.len) |_| {
-        if (c.ReadFile(keyboard, &buf, 1, &size, null) == 0 or size != 1) return error.ReadEofMarker;
+        buf[0] = eofConsoleByte(keyboard);
         matched = if (buf[0] == eof_marker[matched]) matched + 1 else @intFromBool(buf[0] == eof_marker[0]);
         if (matched == eof_marker.len) break;
     } else return error.MissingEofMarker;
@@ -893,7 +907,7 @@ fn eofProbe(io: std.Io, redirect: bool) !void {
     if (c.WriteFile(display, ready, ready.len, &size, null) == 0 or size != ready.len) c.ExitProcess(97);
     // In terminal mode stderr goes to the window, so expose the failure
     // stage through the process status as well.
-    if (c.ReadFile(keyboard, &buf, 1, &size, null) == 0 or size != 1) c.ExitProcess(91);
+    buf[0] = eofConsoleByte(keyboard);
     if (buf[0] != 'k') c.ExitProcess(0x5c00 | @as(u32, buf[0]));
     const cols: i16 = if (redirect) 64 else 80;
     const rows: i16 = if (redirect) 14 else 24;
@@ -946,6 +960,9 @@ fn waitPipeTitle(hwnd: c.HWND, process: c.HANDLE, hosted: bool, redirect: bool, 
     var stage: []const u16 = &.{};
     errdefer {
         var code: u32 = 0;
+        // Window teardown may precede the probe's diagnostic exit code.
+        // Wait only on failure, without extending the title deadline.
+        if (c.IsWindow(hwnd) == 0) _ = c.WaitForSingleObject(process, 2000);
         _ = c.GetExitCodeProcess(process, &code);
         std.debug.print("Pipe hosted={} redirect={} expected={s} last={f} exit=0x{x} window={}\n", .{
             hosted, redirect, title, std.unicode.fmtUtf16Le(stage), code, c.IsWindow(hwnd) != 0,
@@ -1271,7 +1288,7 @@ fn checkDiscovery(io: std.Io, a: std.mem.Allocator, exe: []const u8, profile: []
     const decoy = try std.fs.path.join(a, &.{ profile, "termole.toml" });
     const explicit = try std.fs.path.join(a, &.{ profile, "explicit.toml" });
     var vars = try (std.process.Environ{ .block = .global }).createMap(a);
-    try vars.put("APPDATA", profile);
+    try vars.put("XDG_CONFIG_HOME", profile);
     try dir.writeFile(io, .{ .sub_path = decoy, .data = "broken = [" });
     defer dir.deleteFile(io, decoy) catch {};
     try dir.writeFile(io, .{ .sub_path = explicit, .data = "[main]\ntitle='explicit'" });
@@ -1300,7 +1317,32 @@ fn checkDiscovery(io: std.Io, a: std.mem.Allocator, exe: []const u8, profile: []
             return error.DiscoveryStatus;
         }
     }
-    // The client has a different APPDATA. -E only changes child processes.
+    // With no usable XDG root, prefer HOME/.config to a legacy APPDATA file.
+    const fallback = try std.fs.path.join(a, &.{ profile, ".config" });
+    try dir.createDir(io, fallback, .default_dir);
+    defer dir.deleteDir(io, fallback) catch {};
+    const nested = try std.fs.path.join(a, &.{ fallback, "termole" });
+    try dir.createDir(io, nested, .default_dir);
+    defer dir.deleteDir(io, nested) catch {};
+    const home_config = try std.fs.path.join(a, &.{ nested, "termole.toml" });
+    try dir.writeFile(io, .{ .sub_path = home_config, .data = "broken = [" });
+    defer dir.deleteFile(io, home_config) catch {};
+    try vars.put("HOME", profile);
+    try vars.put("APPDATA", profile);
+    for ([_][]const u8{ profile, "", "relative", fallback, "" }, [_]u8{ 0, 230, 230, 230, 230 }, 0..) |base, expected, i| {
+        if (i == 4) {
+            try dir.deleteFile(io, home_config);
+            try dir.writeFile(io, .{ .sub_path = config, .data = "broken = [" });
+        }
+        try vars.put("XDG_CONFIG_HOME", base);
+        var child = try std.process.spawn(io, .{ .argv = &.{ app, "-C" }, .environ_map = &vars, .cwd = .{ .path = profile }, .stderr = .ignore });
+        defer child.kill(io);
+        if (c.WaitForSingleObject(child.id.?, 10000) != 0) return error.DiscoveryTimeout;
+        const status = try child.wait(io);
+        if (status != .exited or status.exited != expected) return error.XdgDiscoveryStatus;
+    }
+    try dir.writeFile(io, .{ .sub_path = config, .data = "[main]\nlocked-title=true\ntitle='discovery-active'" });
+    // The client has a different XDG_CONFIG_HOME. -E only changes child processes.
     var client = try std.process.spawn(io, .{ .argv = &.{ app, "--client", pid, "-E", "--", "cmd.exe", "/d", "/q" }, .stderr = .pipe });
     defer client.kill(io);
     const hwnd = try windowByTitle(id, "discovery-active");
@@ -1582,7 +1624,7 @@ pub fn main(init: std.process.Init) !void {
         const script = try dir.realPathFileAlloc(io, args.next() orelse return error.MissingScript, a);
         const path = std.fs.path.dirname(app).?;
         var env = try init.environ_map.clone(a);
-        try env.put("APPDATA", path);
+        try env.put("XDG_CONFIG_HOME", path);
         try env.put("FZF_DEFAULT_OPTS", "");
         try env.put("FZF_DEFAULT_OPTS_FILE", "");
         var child = try std.process.spawn(io, .{
@@ -2062,7 +2104,7 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().createDir(io, profile_path, .default_dir);
     defer std.Io.Dir.cwd().deleteDir(io, profile_path) catch {};
     const profile = try std.Io.Dir.cwd().realPathFileAlloc(io, profile_path, a);
-    try server_vars.put("APPDATA", profile);
+    try server_vars.put("XDG_CONFIG_HOME", profile);
     try server_vars.put("TERMOLE_CLIENT_MARK", "server");
     try server_vars.put("TERMOLE_SERVER_ONLY", "server-only");
     var host = try std.process.spawn(io, .{ .argv = &.{ exe, "--server", "-S", "--print-pid=1" }, .stdout = .pipe, .environ_map = &server_vars });

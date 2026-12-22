@@ -6,9 +6,9 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 
 从 v0.2.2 升级时，请将 `applet -- PROGRAM` 改为 `--pipe -e PROGRAM`。旧子命令已移除。脚本请改用 [termole.run 的管道选项](#从脚本启动管道任务)。
 
-## 下载并运行 v0.2.5
+## 下载并运行 v0.2.6
 
-[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.5/termole.exe)
+[下载 termole.exe（Windows x64）](https://github.com/Coh1e/termole/releases/download/v0.2.6/termole.exe)
 
 只需下载这一个文件，双击即可打开默认 Shell。无需安装或解压。目标系统为 Windows 10 1809 及以上版本（x64），已在 Windows 11 x64 验证，Windows 10 1809 和早期 Windows 11 尚未实机验证。
 
@@ -20,11 +20,11 @@ Termole 是原生 Windows 终端。你可以在窗口中运行 Shell 和 TUI，�
 .\termole.exe -- cmd.exe
 ~~~
 
-首次启动终端时，程序会在用户临时目录的 `Termole-ConPTY-1.25.261109001` 子目录中展开内嵌的微软运行库，加载前逐字节核对。缓存不可用时回退到系统 ConPTY，部分终端控制序列可能被系统拦截。
+首次启动终端时，Termole 会在 `$XDG_CACHE_HOME/termole/conpty-1.25.261109001`（默认位于 `~/.cache/termole/`）展开内嵌的微软运行库，加载前逐字节核对。缓存不可用时回退到系统 ConPTY，部分终端控制序列可能被系统拦截。
 
 Termole 支持 CMD 和 PowerShell 直接等待进程并接收结果。Windows 11 24H2（内部版本 26100）及以上使用内嵌的[控制台分配策略](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy)，双击只打开 Termole 窗口。仍以 Windows 10 1809 x64 为最低目标，较旧系统双击时可能出现额外控制台。
 
-[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.5) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.5/docs/plan/parity/results.md)
+[发布说明](https://github.com/Coh1e/termole/releases/tag/v0.2.6) · [foot 1.28.0 功能对照](https://github.com/Coh1e/termole/blob/v0.2.6/docs/plan/parity/results.md)
 
 ## 构建和测试 Zig 版
 
@@ -306,7 +306,11 @@ $result = 1..1000 | .\termole.exe --pipe -W 60x15 -T "选择数字" -e fzf.exe -
 
 ### 加载和重载 TOML 配置
 
-当前源码在未指定配置时查找 `%APPDATA%\Termole\termole.toml`。在 PowerShell 中可用 `$env:APPDATA\Termole\termole.toml` 定位它。默认文件不存在时使用内置设置，文件有误时会报错。用 `termole -C` 检查配置。托管窗口使用 Server 的 APPDATA，`-E` 仅影响子进程环境。不会搜索当前目录，也不会自动执行旁边的 `init.js`。
+从 v0.2.6 起优先使用 XDG 目录。用 `termole -C` 检查配置。
+
+- 显式 `-c FILE` 优先。未指定时读取 `$XDG_CONFIG_HOME/termole/termole.toml`，未设置有效的根目录时读取 `~/.config/termole/termole.toml`。仅当这个文件不存在时兼容读取旧的 `%APPDATA%\Termole\termole.toml`。都不存在时使用内置设置。文件有误会报错，不会继续回退。
+- 内嵌 ConPTY 缓存使用 `$XDG_CACHE_HOME/termole/conpty-1.25.261109001`，默认在 `~/.cache/termole/` 下。缓存要求本地盘符路径，不可用时回退到系统 ConPTY。
+- `~` 优先取 `HOME`，其次取 `USERPROFILE`。目录环境变量必须是绝对路径，空值和相对路径会被忽略。托管窗口使用 Server 的目录环境，`-E` 只影响子进程。不会搜索当前目录或自动执行旁边的 `init.js`。
 
 使用 `-c FILE`、`--config FILE` 或 `--config=FILE` 可直接指定入口文件，跳过默认查找。v0.2.1 需要显式指定配置。窗口启动时已加载的文件在重载时若被删除，重载失败并保留生效中的配置。首次创建默认文件后请新开窗口。
 
@@ -396,7 +400,7 @@ $LASTEXITCODE
 
 `-o` 和 `--override` 接受 `[表名.]键=值`，省略表名时使用 `main`。含空格的参数在 PowerShell 中可整体加单引号。文件和脚本加载完成后，按命令行顺序应用覆盖项，同一设置以后者为准。窗口尺寸、模式和工作目录的专用参数优先。重载时会重新应用覆盖项，通过 `spawn-terminal` 打开的新窗口也会继承这些覆盖项。
 
-要复用配色或快捷键，可在已有的 `[main]` 中加入 `include`。它接受单个路径或路径数组。使用 Windows 绝对路径，或用 `~/` 指向宿主进程的 `USERPROFILE`。TOML 单引号字符串中的反斜杠无需转义。
+要复用配色或快捷键，可在已有的 `[main]` 中加入 `include`。它接受单个路径或路径数组。使用 Windows 绝对路径，或用 `~/` 指向宿主进程的主目录。TOML 单引号字符串中的反斜杠无需转义。
 
 ~~~toml
 [main]

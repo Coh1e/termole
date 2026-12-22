@@ -8,7 +8,6 @@ const invalid = std.math.maxInt(usize);
 extern "kernel32" fn CreatePseudoConsole(Coord, H, H, u32, *H) callconv(.winapi) i32;
 extern "kernel32" fn ResizePseudoConsole(H, Coord) callconv(.winapi) i32;
 extern "kernel32" fn ClosePseudoConsole(H) callconv(.winapi) void;
-extern "kernel32" fn GetTempPathW(u32, [*]u16) u32;
 extern "kernel32" fn GetLastError() u32;
 extern "kernel32" fn CreateDirectoryW([*:0]const u16, ?H) i32;
 extern "kernel32" fn GetFileAttributesW([*:0]const u16) u32;
@@ -73,6 +72,26 @@ fn pin(dir: []const u16, dest: [:0]const u16, bytes: []const u8) !H {
     return file;
 }
 
+// Only create missing components of an absolute local cache path.
+fn ensureDirectory(dir: [:0]const u16) !void {
+    if (GetFileAttributesW(dir) == 0xffffffff) {
+        if (CreateDirectoryW(dir.ptr, null) == 0) switch (GetLastError()) {
+            183 => {},
+            3 => {
+                const split = std.mem.lastIndexOfScalar(u16, dir, '\\') orelse return error.CacheCreate;
+                if (split <= 2) return error.CacheCreate;
+                var buf: Path = undefined;
+                @memcpy(buf[0..split], dir[0..split]);
+                buf[split] = 0;
+                try ensureDirectory(buf[0..split :0]);
+                if (CreateDirectoryW(dir.ptr, null) == 0 and GetLastError() != 183) return error.CacheCreate;
+            },
+            else => return error.CacheCreate,
+        };
+    }
+    if (GetFileAttributesW(dir) & 0x410 != 0x10) return error.InvalidCache;
+}
+
 pub const Runtime = struct {
     create: *const @TypeOf(CreatePseudoConsole) = CreatePseudoConsole,
     resize: *const @TypeOf(ResizePseudoConsole) = ResizePseudoConsole,
@@ -88,13 +107,16 @@ pub const Runtime = struct {
     }
 
     fn embedded() !Runtime {
-        var root: Path = undefined;
-        const len = GetTempPathW(root.len, &root);
-        if (len < 3 or len >= root.len or root[1] != ':' or root[2] != '\\' or root[len - 1] != '\\') return error.NoLocalData;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const root = try @import("user_paths").root(a, .cache) orelse return error.NoLocalData;
+        if (root[1] != ':') return error.NoLocalData;
+        const cache = try std.fs.path.join(a, &.{ root, "termole" });
+        std.mem.replaceScalar(u8, cache, '/', '\\');
         var buf: Path = undefined;
-        const dir = try path(&buf, root[0 .. len - 1], wide("Termole-ConPTY-1.25.261109001"));
-        if (CreateDirectoryW(dir.ptr, null) == 0 and GetLastError() != 183) return error.CacheCreate;
-        if (GetFileAttributesW(dir) & 0x410 != 0x10) return error.InvalidCache;
+        const dir = try path(&buf, try std.unicode.wtf8ToWtf16LeAlloc(a, cache), wide("conpty-1.25.261109001"));
+        try ensureDirectory(dir);
         var dll_path: Path = undefined;
         var host_path: Path = undefined;
         const file = try path(&dll_path, dir, wide("conpty.dll"));

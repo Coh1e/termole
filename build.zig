@@ -14,7 +14,9 @@ pub fn build(b: *std.Build) void {
     compile_info.addFileArg(b.path("third_party/foot/foot.info"));
     const install_info = b.addInstallDirectory(.{ .source_dir = database, .install_dir = .prefix, .install_subdir = "share/terminfo" });
     b.step("terminfo", "Compile and install foot and foot-direct under the build prefix").dependOn(&install_info.step);
-    const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false });
+    // Match the upstream VT release profile without weakening Termole's checks.
+    const vt_optimize: std.lang.Optimize = if (optimize == .safe) .fast else optimize;
+    const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = vt_optimize, .simd = true });
     b.installFile("LICENSE", "LICENSE");
     b.installFile("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md");
     b.installFile("README.md", "README.md");
@@ -49,6 +51,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const user_paths = b.createModule(.{ .root_source_file = b.path("src/user_paths.zig"), .target = target, .optimize = optimize });
+    const path_tests = b.addRunArtifact(b.addTest(.{ .root_module = user_paths }));
+    test_step.dependOn(&path_tests.step);
+    session.addImport("user_paths", user_paths);
     session.addImport("vt", vt);
     const conpty = "third_party/conpty/1.25.261109001/";
     session.addAnonymousImport("console-host", .{ .root_source_file = b.path(conpty ++ "OpenConsole.exe") });
@@ -69,6 +75,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     app.root_module.addWin32ResourceFile(.{ .file = b.path("src/termole.rc") });
+    app.root_module.addImport("user_paths", user_paths);
     app.root_module.addImport("session", session);
     app.root_module.addImport("vt", vt);
     app.root_module.addImport("metadata", metadata_module);
@@ -151,7 +158,6 @@ pub fn build(b: *std.Build) void {
     desktop.has_side_effects = true;
     desktop.addArg("--desktop");
     desktop.addArtifactArg(app);
-    desktop.removeEnvironmentVariable("APPDATA");
     b.step("test-desktop", "Move the real pointer to resize a test window and sample DWM composition").dependOn(&desktop.step);
     const modes = b.addRunArtifact(hosted);
     modes.has_side_effects = true;
@@ -186,7 +192,6 @@ pub fn build(b: *std.Build) void {
     // Keep helper icon files inside the test workspace, including when the
     // launcher supplies a package-private Windows temporary directory.
     const test_tmp = b.root.joinString(b.allocator, ".zig-cache") catch @panic("OOM");
-    desktop.setEnvironmentVariable("TMP", test_tmp);
     const module_files = b.addWriteFiles();
     _ = module_files.add("project/init.js", "throw Error('unexpected project script');");
     _ = module_files.add("init.js", "if (globalThis.loaded) throw Error('duplicate import'); globalThis.loaded = true;");
@@ -383,7 +388,7 @@ pub fn build(b: *std.Build) void {
     app.root_module.addAnonymousImport("console-license", .{ .root_source_file = b.path(conpty ++ "LICENSE") });
     app.root_module.addAnonymousImport("project-license", .{ .root_source_file = b.path("LICENSE") });
     app.root_module.addAnonymousImport("notices", .{ .root_source_file = b.path("THIRD_PARTY_NOTICES.md") });
-    inline for (.{ "uucode-LICENSE.md", "LICENSE_Bjoern_Hoehrmann", "LICENSE_unicode", "wuffs-LICENSE-MIT" }) |file| {
+    inline for (.{ "uucode-LICENSE.md", "LICENSE_Bjoern_Hoehrmann", "LICENSE_unicode", "wuffs-LICENSE-MIT", "highway-LICENSE-BSD3", "simdutf-LICENSE-MIT" }) |file| {
         b.installFile("third_party/libghostty-vt/" ++ file, "licenses/" ++ file);
         app.root_module.addAnonymousImport(file, .{ .root_source_file = b.path("third_party/libghostty-vt/" ++ file) });
     }
@@ -651,7 +656,7 @@ pub fn build(b: *std.Build) void {
         proportional.expectExitCode(0);
         proportional.expectStdOutEqual("font\r\n");
         proportional.expectStdErrEqual(if (font_case == .warn) "termole: Arial: primary font appears proportional (disable with tweak.font-monospace-warn=false)\n" else "");
-        proportional.removeEnvironmentVariable("APPDATA");
+        isolatePaths(proportional, test_tmp);
         proportional.has_side_effects = true;
         window_tests.step.dependOn(&proportional.step);
         test_step.dependOn(&proportional.step);
@@ -686,10 +691,9 @@ pub fn build(b: *std.Build) void {
     });
     replay.root_module.addImport("vt", vt);
     // Keep notifications and the extracted console runtime in the test cache.
-    for ([_]*std.Build.Step.Run{ session_tests, window_tests, script_tests, input_tests, render_tests, modes, hosted_check, hosted_io, cli, scripted, cwd, bad_cwd, verify, rejected, detached, valid, layered, aliases, class_alias, bad_class, dimensions, absent, missing, invalid }) |run_step| {
+    for ([_]*std.Build.Step.Run{ desktop, shells, delayed, banner, session_tests, window_tests, script_tests, input_tests, render_tests, modes, hosted_check, hosted_io, cli, scripted, cwd, bad_cwd, verify, rejected, detached, valid, layered, aliases, class_alias, bad_class, dimensions, absent, missing, invalid }) |run_step| {
         // The dedicated discovery probe supplies its own isolated profile.
-        run_step.setEnvironmentVariable("TMP", test_tmp);
-        run_step.removeEnvironmentVariable("APPDATA");
+        isolatePaths(run_step, test_tmp);
     }
     const run = b.addRunArtifact(replay);
     b.step("replay", "Read VT from stdin and write plain text").dependOn(&run.step);
@@ -701,4 +705,11 @@ pub fn build(b: *std.Build) void {
     check.expectStdOutEqual("after");
     check.expectStdErrEqual("");
     test_step.dependOn(&check.step);
+}
+
+fn isolatePaths(step: *std.Build.Step.Run, root: []const u8) void {
+    step.setEnvironmentVariable("TMP", root);
+    step.setEnvironmentVariable("XDG_CONFIG_HOME", root);
+    step.setEnvironmentVariable("XDG_CACHE_HOME", root);
+    step.removeEnvironmentVariable("APPDATA");
 }

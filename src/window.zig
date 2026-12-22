@@ -8373,8 +8373,14 @@ const Window = struct {
             rendered = true;
             return;
         }
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
+        // Detach the arena so a nested paint cannot reset the outer frame.
+        var arena = self.view.frame;
+        self.view.frame = std.heap.ArenaAllocator.init(allocator);
+        defer {
+            _ = arena.reset(.{ .retain_with_limit = 1024 * 1024 });
+            self.view.frame.deinit();
+            self.view.frame = arena;
+        }
         var images: []const Terminal.Bitmap = &.{};
         defer Terminal.releaseBitmaps(images);
         var shape: Terminal.Pointer = undefined;
@@ -9314,13 +9320,13 @@ test "only active notification clicks request activation" {
     const title = wide("long title 标题");
     @memcpy(message.title[0..title.len], title);
     const icon = state.notificationIcon(message);
+    try std.testing.expect(icon.hIcon != null and icon.hIcon == Window.applicationIcon());
     try std.testing.expectEqualSlices(u16, title, std.mem.sliceTo(&icon.szInfo, 0));
     try std.testing.expectEqualSlices(u16, wide("Termole"), std.mem.sliceTo(&icon.szInfoTitle, 0));
     try std.testing.expect(icon.dwInfoFlags & c.NIIF_ICON_MASK == c.NIIF_ERROR and icon.dwInfoFlags & c.NIIF_NOSOUND == 0);
     message.silent = true;
     message.body[0] = 'X';
     const with_body = state.notificationIcon(message);
-    try std.testing.expect(icon.hIcon != null and icon.hIcon == Window.applicationIcon());
     try std.testing.expectEqualSlices(u16, title, std.mem.sliceTo(&with_body.szInfoTitle, 0));
     try std.testing.expectEqualSlices(u16, wide("X"), std.mem.sliceTo(&with_body.szInfo, 0));
     try std.testing.expect(with_body.dwInfoFlags & c.NIIF_NOSOUND != 0);

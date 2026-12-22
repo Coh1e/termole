@@ -229,7 +229,7 @@ fn run(io: std.Io, a: std.mem.Allocator, line: []const u16, peer: ?server.Peer) 
     }
     if (std.mem.eql(u8, mode, "--licenses")) {
         if (peer != null or args.next() != null) return error.Usage;
-        inline for (.{ "project-license", "notices", "vt-license", "uucode-LICENSE.md", "LICENSE_Bjoern_Hoehrmann", "LICENSE_unicode", "wuffs-LICENSE-MIT", "js-license", "toml-license", "console-license" }) |name| {
+        inline for (.{ "project-license", "notices", "vt-license", "uucode-LICENSE.md", "LICENSE_Bjoern_Hoehrmann", "LICENSE_unicode", "wuffs-LICENSE-MIT", "highway-LICENSE-BSD3", "simdutf-LICENSE-MIT", "js-license", "toml-license", "console-license" }) |name| {
             try std.Io.File.stdout().writeStreamingAll(io, "\n--- " ++ name ++ " ---\n" ++ @embedFile(name) ++ "\n");
         }
         return 0;

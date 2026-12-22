@@ -2191,7 +2191,175 @@ pub const Terminal = struct {
         return true;
     }
 
-    fn writeChunk(self: Terminal, bytes: []const u8) void {
+    // While both parsers are idle, printable ASCII needs neither a UTF-32
+    // staging buffer nor a second pass to locate escape sequences.
+    fn asciiEnd(bytes: []const u8) usize {
+        var i: usize = 0;
+        const V = @Vector(16, u8);
+        while (bytes.len - i >= 16) : (i += 16) {
+            const v: V = bytes[i..][0..16].*;
+            const stop: u16 = @bitCast((v -% @as(V, @splat(0x20))) >= @as(V, @splat(0x5f)));
+            if (stop != 0) return i + @ctz(stop);
+        }
+        while (i < bytes.len and bytes[i] -% 0x20 < 0x5f) i += 1;
+        return i;
+    }
+
+    // Only consume a complete, simple SGR. Ghostty handles omitted
+    // fields, colon syntax, long parameters and split sequences.
+    fn simpleSgr(self: Terminal, bytes: []const u8) usize {
+        if (bytes.len < 3 or bytes[1] != '[') return 0;
+        // An empty SGR or a single zero resets exactly one attribute set.
+        if (bytes[2] == 'm' or (bytes.len >= 4 and bytes[2] == '0' and bytes[3] == 'm')) {
+            self.handle.setAttribute(.unset) catch return 0;
+            return if (bytes[2] == 'm') 3 else 4;
+        }
+        var params: [8]u16 = undefined;
+        var i: usize = 2;
+        for (&params, 1..) |*p, count| {
+            const start = i;
+            p.* = 0;
+            while (i < bytes.len and std.ascii.isDigit(bytes[i])) : (i += 1) {
+                if (i - start == 3) return 0;
+                p.* = p.* * 10 + (bytes[i] - '0');
+            }
+            if (start == i or i == bytes.len) return 0;
+            if (bytes[i] == 'm') {
+                self.output.engine.stream.handler.vt(.set_attributes, .{ .params = params[0..count], .params_sep = .empty });
+                return i + 1;
+            }
+            if (bytes[i] != ';') return 0;
+            i += 1;
+        }
+        return 0;
+    }
+
+    // Only append to an untouched row without crossing the right margin.
+    // No old style, grapheme or hyperlink references need releasing here.
+    fn appendBlank(self: Terminal, input: []const u8) usize {
+        const t = self.handle;
+        const screen = t.screens.active;
+        const cur = &screen.cursor;
+        if (input.len < 16 or cur.x != 0 or !cur.page_row.blank or
+            cur.style_id != 0 or cur.hyperlink_id != 0 or cur.pending_wrap or
+            t.scrolling_region.left != 0 or t.status_display != .main or
+            t.modes.get(.insert) or !t.modes.get(.wraparound) or
+            screen.charset.single_shift != null) return 0;
+        switch (screen.charset.charsets.get(screen.charset.gl)) {
+            .utf8, .ascii => {},
+            else => return 0,
+        }
+        const cells = cur.page_pin.cells(.all)[0..t.scrolling_region.right];
+        const Glyph = @TypeOf(cells[0]);
+        const template: Glyph = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 0 } },
+            .wide = .narrow,
+            .protected = cur.protected,
+            .semantic_content = cur.semantic_content,
+        };
+        const bits: u64 = @bitCast(template);
+        const shift = @bitOffsetOf(Glyph, "content");
+        var i: usize = 0;
+        var x: usize = 0;
+        var last: u21 = 0;
+        const V = @Vector(16, u8);
+        while (input.len - i >= 16 and cells.len - x >= 16) {
+            const v: V = input[i..][0..16].*;
+            const stop: u16 = @bitCast((v -% @as(V, @splat(32))) >= @as(V, @splat(95)));
+            if (stop != 0) {
+                // Reuse the previous vector's suffix to finish a short tail
+                // without a per-cell loop. All overlapping cells are ASCII.
+                if (i != 0) {
+                    const tail = @ctz(stop);
+                    i += tail;
+                    x += tail;
+                    const end: V = input[i - 16 ..][0..16].*;
+                    const widened: @Vector(16, u64) = end;
+                    const mask: @Vector(16, u64) = @splat(bits);
+                    cells[x - 16 ..][0..16].* = @bitCast(mask | (widened << @splat(shift)));
+                    last = input[i - 1];
+                }
+                break;
+            }
+            const wide: @Vector(16, u64) = v;
+            const base: @Vector(16, u64) = @splat(bits);
+            cells[x..][0..16].* = @bitCast(base | (wide << @splat(shift)));
+            i += 16;
+            x += 16;
+            last = input[i - 1];
+        }
+        while (i < input.len and x < cells.len) {
+            const b = input[i];
+            if (b -% 32 < 95) {
+                cells[x] = @bitCast(bits | (@as(u64, b) << shift));
+                last = b;
+                i += 1;
+                x += 1;
+                continue;
+            }
+            // Unified ideographs have width two and start a new cluster.
+            // Stop before other scalars or an incomplete sequence.
+            if (b < 0xe4 or b > 0xe9 or input.len - i < 3 or cells.len - x < 2) break;
+            const cp = std.unicode.utf8Decode3(input[i..][0..3].*) catch break;
+            if (cp < 0x4e00 or cp > 0x9fff) break;
+            var head = template;
+            head.wide = .wide;
+            head.content.codepoint.data = cp;
+            var tail = template;
+            tail.wide = .spacer_tail;
+            cells[x] = head;
+            cells[x + 1] = tail;
+            last = cp;
+            i += 3;
+            x += 2;
+        }
+        if (x == 0) return 0;
+        cur.page_row.markWritten();
+        t.previous_char = last;
+        // CR would immediately restore the original cursor and page pin.
+        if (i < input.len and input[i] == '\r') return i + 1;
+        screen.cursorRight(@intCast(x));
+        return i;
+    }
+
+    fn printPrefix(self: Terminal, input: []const u8) usize {
+        const stream = &self.output.engine.stream;
+        if (self.output.observer.phase != .idle or !stream.ground()) return 0;
+        var i: usize = 0;
+        while (i < input.len) {
+            if (input[i] >= 0x20) i += self.appendBlank(input[i..]);
+            if (i == input.len) break;
+            const n = if (input[i] -% 32 < 95) asciiEnd(input[i..]) else 0;
+            if (n != 0) {
+                stream.handler.vtPrintAscii(input[i..][0..n]);
+                i += n;
+                if (i == input.len) break;
+            }
+            switch (input[i]) {
+                '\r' => {
+                    stream.handler.vt(.carriage_return, {});
+                    i += 1;
+                    if (i == input.len or input[i] != '\n') continue;
+                },
+                '\n' => {},
+                0x1b => {
+                    const used = self.simpleSgr(input[i..]);
+                    if (used == 0) break;
+                    i += used;
+                    continue;
+                },
+                else => break,
+            }
+            stream.handler.vt(.linefeed, {});
+            i += 1;
+        }
+        return i;
+    }
+
+    fn writeChunk(self: Terminal, input: []const u8) void {
+        const bytes = input[self.printPrefix(input)..];
+        if (bytes.len == 0) return;
         var start: usize = 0;
         var i: usize = 0;
         const mode = &self.output.observer;
@@ -9257,4 +9425,99 @@ test "mouse reports before layout have valid default geometry" {
     var buf: [128]u8 = undefined;
     const event = Mouse.Event{ .action = .press, .button = .left, .x = 0, .y = 0 };
     try std.testing.expectEqualStrings("\x1b[<0;1;1M", (try mouse.encode(term.handle, event, &buf)).?);
+}
+
+test "printable runs and simple SGR match Ghostty across chunk boundaries" {
+    const input = "0123456789abcdefghijklmn\r\n\x1b[1;32mINFO\x1b[0m 中文é🙂\r\n" ++
+        "\x1b[38;5;208mcolor\x1b[0m\x1b[38:2::5:8:12m!\x1b[m\r\n" ++
+        "\x1b(0qqqqqqqqqqqqqqqqqq\x1b(B\r\n\x1b[4habc\x1b[4l\xff\xe4\xb8Z\r\n" ++
+        "\x1b]8;;https://example.org\x1b\\abcdefghijklmnop\x1b]8;;\x1b\\";
+    var ref = try Terminal.init(28, 8);
+    defer ref.deinit();
+    ref.feed(input);
+    const expected = try ref.text(std.testing.allocator, .scrollback);
+    defer std.testing.allocator.free(expected);
+    for ([_]usize{ 1, 2, 7, 16, 23, 64, input.len }) |size| {
+        var term = try Terminal.init(28, 8);
+        defer term.deinit();
+        var offset: usize = 0;
+        while (offset < input.len) : (offset += size) term.write(input[offset..@min(input.len, offset + size)]);
+        const actual = try term.text(std.testing.allocator, .scrollback);
+        defer std.testing.allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqual(try ref.insertionCell(), try term.insertionCell());
+        try std.testing.expectEqual(try ref.pendingWrap(), try term.pendingWrap());
+        for (0..8) |y| {
+            for (0..28) |x| {
+                try std.testing.expectEqualDeep(try rectTestStyle(ref, @intCast(x), @intCast(y)), try rectTestStyle(term, @intCast(x), @intCast(y)));
+            }
+        }
+    }
+}
+
+test "blank row runs preserve wide cells, graphemes, right margin and CR" {
+    const samples = [_][]const u8{
+        "0123456789abcdefghijklmnopqrstuvwxyz\r\n",
+        "中文终端测试 abc数据123\r\n一二三四五六七八九十",
+        "一\u{301}二🙂三\u{fe0f} abcdefghijklmnop",
+        "abcdefghijklmnop一\rxy\r\nabcdefghi中xyz",
+        "1234567890123456\xe4\x41\x80\xe9\xff\x80X",
+        "\x1b[?7l中文终端测试abcdefghijklmnop",
+        "\x1b[?69h\x1b[2;14s\x1b[?6h中文终端测试 abcdefgh",
+        "一二三四五六七八九\r\nx\x1b[1;2Habc",
+    };
+    for ([_]u16{ 18, 64 }) |cols| {
+        for (samples) |sample| {
+            var ref = try Terminal.init(cols, 5);
+            defer ref.deinit();
+            ref.feed(sample);
+            const expected = try ref.text(std.testing.allocator, .visible);
+            defer std.testing.allocator.free(expected);
+            for ([_]usize{ 0, 1, 2, 7, 16, 17, sample.len }) |split| {
+                var term = try Terminal.init(cols, 5);
+                defer term.deinit();
+                term.write(sample[0..split]);
+                term.write(sample[split..]);
+                const actual = try term.text(std.testing.allocator, .visible);
+                defer std.testing.allocator.free(actual);
+                try std.testing.expectEqualStrings(expected, actual);
+                try std.testing.expectEqual(try ref.insertionCell(), try term.insertionCell());
+                try std.testing.expectEqual(try ref.pendingWrap(), try term.pendingWrap());
+                try std.testing.expectEqual(ref.handle.previous_char, term.handle.previous_char);
+                for (0..5) |y| {
+                    for (0..cols) |x| {
+                        const pos = Terminal.Cell{ .x = @intCast(x), .y = @intCast(y) };
+                        const a = (try ref.viewportRef(pos)).rowAndCell().cell;
+                        const b = (try term.viewportRef(pos)).rowAndCell().cell;
+                        try std.testing.expectEqual(a.wide, b.wide);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "large ConPTY batches preserve SGR resets split at read boundaries" {
+    const row = "\x1b[1;32mINFO\x1b[0m plain \x1b[38;5;208mcolor\x1b[m end\r\n";
+    // Split ESC[0m after ESC at 16 KiB, and ESC[m after '[' at 32 KiB.
+    var data: [16 + 800 * row.len]u8 = undefined;
+    @memset(data[0..16], ' ');
+    for (0..800) |r| @memcpy(data[16 + r * row.len ..][0..row.len], row);
+    var ref = try Terminal.init(48, 4);
+    defer ref.deinit();
+    ref.feed(&data);
+    const expected = try ref.text(std.testing.allocator, .scrollback);
+    defer std.testing.allocator.free(expected);
+    for ([_]usize{ 16384, 32768, data.len }) |size| {
+        var term = try Terminal.init(48, 4);
+        defer term.deinit();
+        var i: usize = 0;
+        while (i < data.len) : (i += size) term.write(data[i..@min(i + size, data.len)]);
+        const actual = try term.text(std.testing.allocator, .scrollback);
+        defer std.testing.allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+        for (0..20) |x| {
+            try std.testing.expectEqualDeep(try rectTestStyle(ref, @intCast(x), 2), try rectTestStyle(term, @intCast(x), 2));
+        }
+    }
 }
