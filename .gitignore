@@ -1,7 +1,4 @@
 /.local/
-/.zig-cache/
-/zig-out/
-/zig-pkg/
 /build/
 /out/
 /Termole-*.zip

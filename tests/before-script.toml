@@ -1,0 +1,5 @@
+[main]
+title = "Before script"
+initial-window-size-chars = "80x24"
+[colors]
+background = "000000"
